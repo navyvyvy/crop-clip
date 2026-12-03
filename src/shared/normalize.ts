@@ -84,6 +84,7 @@ export function normalizeSettings(value: unknown): Settings {
     enable60fps: raw?.enable60fps === true,
     allowMutedRecording: raw?.allowMutedRecording === true,
     enableOriginalStreamRecording: raw?.enableOriginalStreamRecording === true,
+    originalStreamUnlimited: raw?.originalStreamUnlimited === true,
     showRecordingSize: raw?.showRecordingSize === true,
     enableMultiRegion: raw?.enableMultiRegion === true,
     multiRegionMaxCount: normalizeMultiRegionCount(raw?.multiRegionMaxCount),

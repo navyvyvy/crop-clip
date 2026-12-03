@@ -493,7 +493,7 @@ export function createRecordingController({
       offset = response.data.offset;
       start = startTime - offset;
       if (start < 0) return;
-      source = await openMatchingOriginalStream(response.data.playlists, start, probe.signal, !bufferedOnly);
+      source = await openMatchingOriginalStream(response.data.playlists, start, probe.signal, !bufferedOnly, command.settings.originalStreamUnlimited);
     } catch {
       return;
     } finally {
@@ -538,7 +538,7 @@ export function createRecordingController({
       saved = true;
     }, () => video.currentTime - offset, () => end).then(async last => {
       if (session.cancelRequested) return;
-      if (!session.stopRequested) {
+      if (!session.stopRequested && !command.settings.originalStreamUnlimited) {
         showPlayerFeedback(`최대 녹화 시간인 ${MAX_ORIGINAL_STREAM_SECONDS / SECONDS_PER_MINUTE}분에 도달해 저장합니다.`, 8_000);
       }
       if (end !== undefined && last < end - 1 / STANDARD_RECORDING_FRAME_RATE) {

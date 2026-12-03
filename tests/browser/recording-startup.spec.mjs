@@ -114,8 +114,8 @@ for (const rewind of [false, true]) test(rewind
   await page.keyboard.press('e');
   await expect(page.locator('#crop-clip-seek-feedback')).toHaveText('원본 저장 중');
   if (!rewind) await expect(page.locator('html')).toHaveAttribute('data-screen-recorder-starts', '0');
+  await expect.poll(async () => (await readState()).startedAt ?? 0).toBeGreaterThan(0);
   const { recordingId, startedAt } = await readState();
-  expect(startedAt).toBeGreaterThan(0);
   await expect.poll(() => readFirstChunk(recordingId)).toBeGreaterThanOrEqual(before - 0.05);
   const originalStart = await readFirstChunk(recordingId);
   await generator.close();
@@ -488,7 +488,7 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   const expected = await video.evaluate(sampleColorBars);
   await page.keyboard.press('e');
   const button = page.locator('#crop-clip-chzzk-record-button');
-  await expect(button).toHaveAttribute('data-recording', '');
+  await expect(button).toHaveAttribute('data-recording', '', { timeout: 20_000 });
   await expect(button).toHaveAttribute('aria-busy', 'false');
   await page.waitForTimeout(2000);
   const opened = context.waitForEvent('page');

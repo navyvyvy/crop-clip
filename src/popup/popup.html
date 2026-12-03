@@ -69,7 +69,7 @@
               <div class="setting-row">
                 <span class="setting-copy">
                   <span id="original-stream-title" class="setting-title">전체 녹화 원본 사용</span>
-                  <span id="original-stream-desc" class="setting-desc">MP4 · 최대 5분 · 방송 화질과 코덱 유지</span>
+                  <span id="original-stream-desc" class="setting-desc">MP4 · 방송 화질과 코덱 유지</span>
                 </span>
                 <span class="segmented" role="radiogroup" aria-labelledby="original-stream-title" aria-describedby="original-stream-desc">
                   <label>
@@ -80,6 +80,17 @@
                     <input type="radio" name="original-stream-mode" value="on" />
                     <span>ON</span>
                   </label>
+                </span>
+              </div>
+
+              <div class="setting-row">
+                <span class="setting-copy">
+                  <span id="original-limit-title" class="setting-title">원본 저장 시간 제한 해제</span>
+                  <span id="original-limit-desc" class="setting-desc">OFF일 때 최대 5분</span>
+                </span>
+                <span class="segmented" role="radiogroup" aria-labelledby="original-limit-title" aria-describedby="original-limit-desc">
+                  <label><input type="radio" name="original-stream-unlimited" value="off" /><span>OFF</span></label>
+                  <label><input type="radio" name="original-stream-unlimited" value="on" /><span>ON</span></label>
                 </span>
               </div>
 

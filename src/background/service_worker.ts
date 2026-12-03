@@ -1,5 +1,5 @@
 import { deleteRecording, deleteRecordingChunks, getChunksByRecordingId, getRecording, getRecordingDeletionCandidates, putChunk, putPart, putRecording } from "../shared/idb.js";
-import { fail, ok, UNSUPPORTED_RUNTIME_MESSAGE, type AutoDownloadHandledMessage, type ContentCommand, type FinalizeRecordingMessage, type MessageResponse, type PlaybackSource, type PopupCommand, type RecordingErrorMessage, type RuntimeMessage, type StoreRecordingChunkMessage } from "../shared/messages.js";
+import { fail, ok, UNSUPPORTED_RUNTIME_MESSAGE, type ContentCommand, type FinalizeRecordingMessage, type MessageResponse, type PlaybackSource, type PopupCommand, type RecordingErrorMessage, type RuntimeMessage, type StoreRecordingChunkMessage } from "../shared/messages.js";
 import { loadAppState, loadRecordingState, saveRecordingState, updateStoredSettings, waitForSettingsWrites } from "../shared/storage.js";
 import { removeEditOutputs } from "../shared/temporary_outputs.js";
 import { getRegionLimit, normalizeRegion, normalizeRegions } from "../shared/normalize.js";
@@ -329,7 +329,7 @@ async function startRecordingSession(fullPlayer: boolean, sourceTab?: chrome.tab
   if (state.recordingState.status === RECORDING_STATUS.error && state.recordingState.recordingId
     && (await getChunksByRecordingId(state.recordingState.recordingId)).length > 0) {
     if (!await recoverRecording(state.recordingState.recordingId, Date.now())) {
-      return fail("이전 녹화 데이터를 보존하고 있습니다. 저장 공간을 확보한 뒤 다시 시도하거나 녹화 취소 단축키로 삭제하세요.");
+      return fail("이전 녹화 데이터를 보존하고 있습니다. 저장 공간을 확보한 뒤 다시 시도하세요.");
     }
     state = await loadAppState();
   }
@@ -457,27 +457,19 @@ async function stopRecording(recordingId?: string, sourceTabId?: number): Promis
   return response;
 }
 
-async function cancelRecording(sourceTabId?: number): Promise<MessageResponse> {
+async function cancelRecording(sourceTabId?: number, recordingId?: string): Promise<MessageResponse> {
   const initialState = await loadRecordingState();
   if (initialState.status !== RECORDING_STATUS.recording && initialState.status !== RECORDING_STATUS.error) {
     return ok();
   }
-  if (sourceTabId !== undefined && sourceTabId !== initialState.tabId) return fail("다른 탭에서 녹화 중입니다.");
-
-  if (!initialState.recordingId) {
-    await saveRecordingState({ status: RECORDING_STATUS.idle });
-    if (typeof initialState.tabId === "number") {
-      await cancelDirectRecording(initialState.tabId);
-    }
-    return ok();
-  }
-
-  const recordingId = initialState.recordingId;
+  if (sourceTabId === undefined || sourceTabId !== initialState.tabId) return fail("다른 탭에서 녹화 중입니다.");
+  if (!recordingId || recordingId !== initialState.recordingId) return ok();
   return await runRecordingTerminalOperation(recordingId, async () => {
     const state = await loadRecordingState();
     if ((state.status !== RECORDING_STATUS.recording && state.status !== RECORDING_STATUS.error) || state.recordingId !== recordingId) {
       return ok();
     }
+    if (state.tabId !== sourceTabId) return fail("다른 탭에서 녹화 중입니다.");
 
     await saveRecordingState({ status: RECORDING_STATUS.idle });
     if (typeof state.tabId === "number") {
@@ -533,6 +525,11 @@ async function openCompletedRecordingResult(): Promise<boolean> {
     // State persistence can fail after creation. Find the actual result across retries
     // and worker restarts, and ignore tabs that have navigated away from this recording.
     let resultTabId = await findRecordingResultTab(recordingState.recordingId);
+    if (resultTabId === undefined && recordingState.resultTabId !== undefined
+      && !(await chrome.tabs.query({})).some(tab => tab.id === recordingState.resultTabId)) {
+      await finishResultDelivery(recordingState.recordingId);
+      return true;
+    }
     for (let attempt = 0; resultTabId === undefined && attempt < RESULT_TAB_CREATE_ATTEMPTS; attempt += 1) {
       try {
         resultTabId = (await chrome.tabs.create({ url, active: settings.autoFocusResult })).id;
@@ -574,11 +571,11 @@ function ensureCompletedRecordingResult(): Promise<boolean> {
   return resultTabLaunchPromise;
 }
 
-async function handleAutoDownloadHandled(message: AutoDownloadHandledMessage): Promise<MessageResponse> {
+async function finishResultDelivery(recordingId: string): Promise<MessageResponse> {
   const state = await loadRecordingState();
-  if (state.status === RECORDING_STATUS.completed && state.recordingId === message.recordingId) {
+  if (state.status === RECORDING_STATUS.completed && state.recordingId === recordingId) {
     await saveRecordingState({ status: RECORDING_STATUS.idle });
-    await scheduleRecordingDeletion(message.recordingId).catch(() => {});
+    await scheduleRecordingDeletion(recordingId).catch(() => {});
     await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
   }
   return ok();
@@ -750,15 +747,11 @@ async function recoverRecordingAfterTabExit(tabId: number): Promise<void> {
   await recoverRecording(state.recordingId, Date.now());
 }
 
-async function recoverResultAfterTabExit(tabId: number, isWindowClosing: boolean): Promise<void> {
+async function finishResultAfterTabExit(tabId: number): Promise<void> {
+  await resultTabLaunchPromise?.catch(() => {});
   const state = await loadRecordingState();
-  if (state.status !== RECORDING_STATUS.completed || state.resultTabId !== tabId) {
-    return;
-  }
-
-  await saveRecordingState({ ...state, resultTabId: undefined });
-  if (!isWindowClosing) {
-    await ensureCompletedRecordingResult();
+  if (state.status === RECORDING_STATUS.completed && state.resultTabId === tabId && state.recordingId) {
+    await finishResultDelivery(state.recordingId);
   }
 }
 
@@ -798,9 +791,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   });
 });
 
-chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
+chrome.tabs.onRemoved.addListener((tabId) => {
   void recoverRecordingAfterTabExit(tabId).catch(() => {});
-  void recoverResultAfterTabExit(tabId, removeInfo.isWindowClosing).catch(() => {});
+  void finishResultAfterTabExit(tabId).catch(() => {});
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
@@ -886,7 +879,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     if (message.type === "CANCEL_RECORDING") {
-      sendResponse(await cancelRecording(sourceTab?.id));
+      sendResponse(await cancelRecording(sourceTab?.id, message.recordingId));
       return;
     }
 
@@ -926,7 +919,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     if (message.type === "AUTO_DOWNLOAD_HANDLED") {
-      sendResponse(await handleAutoDownloadHandled(message));
+      sendResponse(await finishResultDelivery(message.recordingId));
       return;
     }
 

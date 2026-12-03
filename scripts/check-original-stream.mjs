@@ -270,6 +270,20 @@ try {
     assert.equal(savedEnd, 121.69 + MAX_ORIGINAL_STREAM_SECONDS, "automatically stop at five minutes of media");
     assert.equal(count, 151, "save the final fragment even when the five-minute limit falls inside it");
   }
+  globalThis.fetch = async value => {
+    const name = new URL(value).pathname.split("/").at(-1);
+    if (name === "live.m3u8") return new Response(timedPlaylist);
+    if (name === "init.mp4") return new Response(init);
+    const index = Number(name.match(/^clip-(\d+)\.m4v$/)?.[1]);
+    assert.ok(Number.isInteger(index));
+    return new Response(fragment(120_000 + index * 2_000));
+  };
+  const unlimited = await openMatchingOriginalStream([url.href], 121.69, new AbortController().signal, false, true);
+  let unlimitedCount = 0;
+  const unlimitedEnd = await unlimited.record(async () => { unlimitedCount++; }, () => 423.3,
+    () => unlimitedCount === 152 ? 423.3 : undefined);
+  assert.equal(unlimitedEnd, 423.3, "without the limit, save beyond five minutes until the stop request");
+  assert.equal(unlimitedCount, 152);
 
   globalThis.fetch = async () => new Response(manifest.replace("first.m4v", "https://example.test/unexpected.m4v"));
   await assert.rejects(() => openOriginalStream(url, 121, new AbortController().signal), /지원하지 않는 방송 주소/);

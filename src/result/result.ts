@@ -19,7 +19,6 @@ import {
   getNextSizeSplitSeconds,
   getSplitIntervalForCount,
   isFullTimeRange,
-  MAX_ORIGINAL_STREAM_SECONDS,
   MILLISECONDS_PER_SECOND,
   megabytesToBytes,
   normalizeTimeRange,
@@ -622,12 +621,12 @@ async function repairWebmGaps(part: LoadedPart, opening: boolean, middle: boolea
 
 async function prepareOriginalStream(part: LoadedPart): Promise<LoadedPart> {
   const start = part.originalStreamStart!;
-  const end = Math.min(part.originalStreamEnd ?? Infinity, start + MAX_ORIGINAL_STREAM_SECONDS);
+  const duration = part.originalStreamEnd === undefined ? undefined : part.originalStreamEnd - start;
   const storageError = () => new Error("대용량 원본을 저장할 임시 공간을 열 수 없습니다. 저장 공간을 확보한 뒤 다시 시도하거나 방송 조각을 백업하세요.");
   const useDisk = part.size >= DISK_OUTPUT_MIN_BYTES;
   if (useDisk && (!navigator.locks || !navigator.storage?.getDirectory)) throw storageError();
   const save = async (output: Blob): Promise<LoadedPart> => {
-    const blob = await capMp4PlaybackDuration(output, end - start);
+    const blob = duration === undefined ? output : await capMp4PlaybackDuration(output, duration);
     const prepared = { ...part, blob, size: blob.size, originalStreamStart: undefined, originalStreamEnd: undefined } satisfies LoadedPart;
     return savePreparedPart(prepared, useDisk);
   };
@@ -636,7 +635,7 @@ async function prepareOriginalStream(part: LoadedPart): Promise<LoadedPart> {
     const convert = async () => {
       const code = await ffmpeg.exec([
         "-seek_timestamp", "1", "-ss", String(start), "-i", inputName,
-        "-t", String(end - start),
+        ...(duration === undefined ? [] : ["-t", String(duration)]),
         "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-use_editlist", "1",
         "-avoid_negative_ts", "disabled", "-movflags", "+faststart", name,
       ]);
@@ -2133,6 +2132,7 @@ elements.trimSelection.addEventListener("pointerup", (event) => finishTrimDrag(e
 elements.trimSelection.addEventListener("pointercancel", (event) => finishTrimDrag(event, true));
 
 document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
   if (event.key === "Enter" && event.target instanceof HTMLElement && event.target.matches("select, input:not([type='range'])")) {
     event.target.blur();
     return;
@@ -2141,8 +2141,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (getShortcutKey(event) === "m") {
-    if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey
-      || isEditableShortcutTarget(event.target)) {
+    if (isEditableShortcutTarget(event.target)) {
       return;
     }
     event.preventDefault();

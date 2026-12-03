@@ -275,9 +275,9 @@ async function fetchFragment(url: string, signal: AbortSignal): Promise<Blob> {
   return readOriginalBody(await fetchOriginal(url, signal));
 }
 
-export async function openMatchingOriginalStream(playlists: string[], startSeconds: number, signal: AbortSignal, waitForLiveFragment: boolean) {
+export async function openMatchingOriginalStream(playlists: string[], startSeconds: number, signal: AbortSignal, waitForLiveFragment: boolean, unlimited = false) {
   const urls = [...new Set(playlists.map(playlist => getOriginalPlaylist(playlist).href))];
-  if (urls.length === 1) return openOriginalStream(new URL(urls[0]), startSeconds, signal, { waitForLiveFragment });
+  if (urls.length === 1) return openOriginalStream(new URL(urls[0]), startSeconds, signal, { waitForLiveFragment, unlimited });
   let waitFor: { url: URL; availableThrough: number } | undefined;
   let lastError: unknown = new OriginalStreamError("이 재생 방식의 원본 목록을 찾지 못했습니다.");
   for (const value of urls) {
@@ -286,7 +286,7 @@ export async function openMatchingOriginalStream(playlists: string[], startSecon
     const attempt = new AbortController();
     const deadline = setTimeout(() => attempt.abort(), 1_000);
     try {
-      return await openOriginalStream(url, startSeconds, AbortSignal.any([signal, attempt.signal]), { waitForLiveFragment: false });
+      return await openOriginalStream(url, startSeconds, AbortSignal.any([signal, attempt.signal]), { waitForLiveFragment: false, unlimited });
     } catch (error) {
       attempt.abort();
       signal.throwIfAborted();
@@ -298,11 +298,11 @@ export async function openMatchingOriginalStream(playlists: string[], startSecon
       clearTimeout(deadline);
     }
   }
-  if (waitForLiveFragment && waitFor) return openOriginalStream(waitFor.url, startSeconds, signal);
+  if (waitForLiveFragment && waitFor) return openOriginalStream(waitFor.url, startSeconds, signal, { unlimited });
   throw lastError;
 }
 
-export async function openOriginalStream(url: URL, startSeconds: number, signal: AbortSignal, { waitForLiveFragment = true } = {}) {
+export async function openOriginalStream(url: URL, startSeconds: number, signal: AbortSignal, { waitForLiveFragment = true, unlimited = false } = {}) {
   const loadPlaylist = async (requestSignal = signal) =>
     parsePlaylist(await (await readOriginalBody(await fetchOriginal(url, requestSignal))).text(), url);
   let playlist = await loadPlaylist();
@@ -381,7 +381,7 @@ export async function openOriginalStream(url: URL, startSeconds: number, signal:
   }
   if (index === lastIndex) last = undefined;
   let next = playlist.sequence + index + 1;
-  const limit = startSeconds + MAX_ORIGINAL_STREAM_SECONDS;
+  const limit = unlimited ? Infinity : startSeconds + MAX_ORIGINAL_STREAM_SECONDS;
   let firstChunk: Blob | undefined = new Blob([init, first], { type: "video/mp4" });
   const stopDeadline = new AbortController();
   const requestSignal = AbortSignal.any([signal, stopDeadline.signal]);

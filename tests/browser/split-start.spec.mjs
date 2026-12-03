@@ -292,6 +292,57 @@ test('original MP4 playback cap preserves the start and media bytes', async ({ e
   expect(measured.invalidUnchanged).toBe(true);
 });
 
+test('original recording time limit is optional and long results remain playable', async ({ extension }) => {
+  const { context, worker } = extension;
+  const page = await context.newPage();
+  const base = `chrome-extension://${new URL(worker.url()).host}`;
+  await page.goto(`${base}/popup/popup.html`);
+  const off = page.locator('input[name="original-stream-unlimited"][value="off"]');
+  const on = page.locator('input[name="original-stream-unlimited"][value="on"]');
+  await expect(off).toBeChecked();
+  await expect(on).toBeDisabled();
+  await page.locator('label:has(input[name="original-stream-mode"][value="on"])').click();
+  await expect(on).toBeEnabled();
+  await page.locator('label:has(input[name="original-stream-unlimited"][value="on"])').click();
+  await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings.originalStreamUnlimited)).toBe(true);
+  await page.reload();
+  await expect(on).toBeChecked();
+
+  await page.goto(`${base}/result/result.html`);
+  const id = await page.evaluate(async () => {
+    const { loadFfmpeg, readFfmpegBlob, releaseFfmpeg } = await import('/result/ffmpeg.js');
+    const { putRecording, putPart } = await import('/shared/idb.js');
+    const ffmpeg = await loadFfmpeg(() => {});
+    try {
+      const filename = 'long-source.mp4';
+      const code = await ffmpeg.exec([
+        '-f', 'lavfi', '-i', 'testsrc2=size=64x64:rate=2:duration=308',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000:duration=308',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '4', '-c:a', 'aac', '-b:a', '24k',
+        '-movflags', '+frag_keyframe+empty_moov+default_base_moof', filename,
+      ]);
+      if (code !== 0) throw new Error('Could not generate long MP4 fixture');
+      const blob = await readFfmpegBlob(ffmpeg, filename, 'video/mp4');
+      const id = crypto.randomUUID(), createdAt = Date.now();
+      await putRecording({ id, createdAt, endedAt: createdAt + 306000, totalSize: blob.size, actualExtension: 'mp4' });
+      await putPart({ id: `${id}:part:001`, recordingId: id, index: 1, filename, extension: 'mp4', mimeType: blob.type,
+        blob, size: blob.size, createdAt, originalStreamStart: 0, originalStreamEnd: 306, captureMethod: 'original' });
+      return id;
+    } finally { await releaseFfmpeg(); }
+  });
+  await page.goto(`${base}/result/result.html?id=${id}`);
+  await expect(page.locator('#result-loading')).toBeHidden({ timeout: 30_000 });
+  const preview = page.locator('#preview-video');
+  await expect.poll(() => preview.evaluate(video => video.duration)).toBeCloseTo(306, 1);
+  const lastFrame = await preview.evaluate(async video => {
+    const seeked = new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
+    video.currentTime = 305;
+    await seeked;
+    return { width: video.videoWidth, time: video.currentTime };
+  });
+  expect(lastFrame).toEqual({ width: 64, time: 305 });
+});
+
 test('large WebM seek metadata is prepared on disk and remains playable after cleanup', async ({ extension }) => {
   const { context, worker } = extension;
   const result = await context.newPage();

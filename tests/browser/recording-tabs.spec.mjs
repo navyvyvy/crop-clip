@@ -135,7 +135,9 @@ test('other tabs lock all recording controls and unlock after the owner stops', 
       await other.mouse.up();
       await full.focus();
       await other.keyboard.press('Enter');
+      await other.keyboard.press('c');
       await expect(other.locator('#crop-clip-seek-feedback')).toHaveCount(0);
+      expect((await state()).recordingId).toBe(recording.recordingId);
       await select.dispatchEvent('pointerdown', { button: 0 });
       await other.keyboard.press('a');
       await other.keyboard.press('x');
@@ -202,7 +204,13 @@ test('other tabs lock all recording controls and unlock after the owner stops', 
     const startupTrimmed = mode === 'full' && (await result.locator('#split-status').textContent()) === '녹화 초반의 끊긴 구간을 제외했습니다.';
     // The cut can advance to the next keyframe, up to 1.25 seconds past the detected stall.
     const trimAllowance = startupTrimmed ? STARTUP_TRIM_MAX_SECONDS + 1.25 : 0;
-    await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeGreaterThan(32 - trimAllowance);
+    const removedGapSeconds = await result.evaluate(async () => {
+      const { getPartsByRecordingId } = await import('/shared/idb.js');
+      const id = new URL(location.href).searchParams.get('id');
+      const parts = await getPartsByRecordingId(id);
+      return parts.reduce((seconds, part) => seconds + (part.removedVideoGapSeconds ?? 0), 0);
+    });
+    await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeGreaterThan(32 - trimAllowance - removedGapSeconds);
     await expect.poll(async () => (await state()).status).toBe('idle');
     if (mode === 'full') {
       expect(await storedRegions()).toEqual({ region: null, regions: [] });

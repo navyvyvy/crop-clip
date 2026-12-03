@@ -22,7 +22,7 @@ function fixture(options = {}) {
         getContexts: async () => results.filter(tab => tab.url.startsWith('chrome-extension://test/')).map(tab => ({ documentUrl: tab.url, tabId: results.indexOf(tab) + 8 })),
       },
       tabs: {
-        query: async () => [{ id: 7, url: 'https://chzzk.naver.com/test' }],
+        query: async () => [{ id: 7, url: 'https://chzzk.naver.com/test' }, ...results.map((tab, index) => ({ ...tab, id: index + 8 }))],
         create: async tabOptions => { results.push(tabOptions); return { id: results.length + 7, ...tabOptions }; },
         sendMessage: (_tabId, _message, callback) => callback({ ok: false, error: 'The recording owner disconnected' }),
       },
@@ -56,7 +56,7 @@ function fixture(options = {}) {
     const RECOVERY_FINALIZE_ATTEMPTS = 3, CHECKPOINT_FINALIZE_DELAY_MS = 0;
     const ok = data => ({ ok: true, data }), fail = error => ({ ok: false, error });
     ${code}
-    return { storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult };
+    return { storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult, finishResultAfterTabExit };
   `)(env);
   return { api, parts, results, deleted, options, get chunks() { return chunks; }, get recording() { return recording; }, get state() { return state; }, set state(next) { state = next; } };
 }
@@ -181,6 +181,7 @@ test('a different tab cannot terminate the recording before its first checkpoint
   assert.equal((await f.api.stopRecording(undefined, 9)).ok, false);
   assert.equal(f.state.status, 'recording');
   assert.equal((await f.api.cancelRecording(9)).ok, false);
+  assert.equal((await f.api.cancelRecording()).ok, false);
   assert.equal(f.state.recordingId, 'clip');
   assert.deepEqual(f.deleted, []);
 });
@@ -188,7 +189,7 @@ test('a different tab cannot terminate the recording before its first checkpoint
 test('explicit cancellation discards retained data and late errors do not affect another recording', async () => {
   const f = fixture({ failFinalize: true });
   await f.api.handleRecordingError({ recordingId: 'clip', error: 'Storage full' });
-  await f.api.cancelRecording();
+  await f.api.cancelRecording(7, 'clip');
   assert.equal(f.state.status, 'idle');
   assert.deepEqual(f.deleted, ['clip']);
   assert.equal(await f.api.recoverRecording('clip', 5000), false);
@@ -197,6 +198,15 @@ test('explicit cancellation discards retained data and late errors do not affect
   assert.equal(f.state.recordingId, 'new-clip');
   assert.equal(f.state.status, 'recording');
   assert.deepEqual(f.deleted, ['clip']);
+});
+
+test('a stale cancel from the owner tab must preserve the current recording', async () => {
+  const f = fixture();
+  await f.api.cancelRecording(7, 'older');
+  await f.api.cancelRecording(7);
+  assert.equal(f.state.recordingId, 'clip');
+  assert.equal(f.state.status, 'recording');
+  assert.deepEqual(f.deleted, []);
 });
 
 test('a state write failure after opening the result must reuse that tab on retry', async () => {
@@ -215,4 +225,22 @@ test('an old result tab that navigated away cannot block delivery', async () => 
   assert.equal(f.results.length, 2);
   assert.ok(f.results[1].url.includes('result/result.html?id=clip'));
   assert.equal(f.state.status, 'idle');
+});
+
+test('closing the automatic-download result releases the recording without opening a replacement', async () => {
+  const f = fixture();
+  f.state = { status: 'completed', recordingId: 'clip', tabId: 7, resultTabId: 8 };
+  await f.api.finishResultAfterTabExit(8);
+  assert.equal(f.state.status, 'idle');
+  assert.deepEqual(f.results, []);
+  assert.deepEqual(f.deleted, []);
+});
+
+test('an automatic-download result that is already closed is not reopened by a retry', async () => {
+  const f = fixture();
+  f.state = { status: 'completed', recordingId: 'clip', tabId: 7, resultTabId: 8 };
+  assert.equal(await f.api.ensureCompletedRecordingResult(), true);
+  assert.equal(f.state.status, 'idle');
+  assert.deepEqual(f.results, []);
+  assert.deepEqual(f.deleted, []);
 });

@@ -176,6 +176,11 @@ test('seek feedback shows the movement available at the beginning of the video',
   await expect.poll(() => video.evaluate(video => video.seeking)).toBe(false);
   await page.keyboard.press('ArrowLeft');
   await expect(feedback).toHaveText('0초');
+  await video.evaluate(video => video.remove());
+  const handled = await page.evaluate(() => !window.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'ArrowLeft', code: 'ArrowLeft', bubbles: true, cancelable: true,
+  })));
+  expect(handled, 'leave arrow keys to the page when there is no player').toBe(false);
 });
 
 test('full recording and screenshot shortcuts work with their buttons hidden', async ({ extension }) => {

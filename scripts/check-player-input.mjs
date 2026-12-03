@@ -116,15 +116,17 @@ assert.equal(freshState.recordingState.status, 'recording');
 delete globalThis.chrome;
 
 const actions = [];
-const makeShortcutHandler = new Function("actions", "getShortcutKey", "multiRegionEnabled = false", "recordKey = 'r'", `
+const makeShortcutHandler = new Function("actions", "getShortcutKey", "multiRegionEnabled = false", "recordKey = 'r'", "currentRecordingState = { status: 'recording' }", "localRecording = { recordingId: 'clip' }", `
   const isChzzkClipEditorPage = () => false, isEditableShortcutTarget = target => target === 'input';
   const seekEnabled = false, shortcutsEnabled = true, fullRecordButtonEnabled = true, fullScreenshotButtonEnabled = true;
   const shortcutKeys = { regionRecord: recordKey, fullRecord: 'e', cancelRecording: 'c', fullScreenshot: 'd' };
   const currentRegions = [{}, {}], getActiveRegionLimit = () => 2, setActiveRegion = index => actions.push(index);
   const toggleRecording = async full => actions.push(full ? 'full' : 'region');
-  const cancelRecording = async () => actions.push('cancel');
+  const recordingCommandInFlight = null;
+  const getDirectRecording = () => localRecording;
+  const runRecordingCommand = async () => actions.push('cancel');
   const captureFullScreenshot = () => actions.push('screenshot');
-  ${compile('handleShortcut')}
+  ${compile('handleShortcut', 'cancelRecording')}
   return handleShortcut;
 `);
 const handleShortcut = makeShortcutHandler(actions, getShortcutKey);
@@ -138,6 +140,14 @@ for (const [key, code, action] of [['r','KeyR','region'], ['ㄱ','KeyR','region'
     handleShortcut({ ...event, ...ignored });
     assert.deepEqual(actions, [], 'typing, modifiers and held keys must remain untouched');
   }
+}
+
+for (const state of [{ status: 'idle' }, { status: 'completed' }, { status: 'idle', recordingElsewhere: true }, { status: 'recording' }, { status: 'error' }]) {
+  actions.length = 0;
+  const event = { key: 'c', code: 'KeyC', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  makeShortcutHandler(actions, getShortcutKey, false, 'r', state, null)(event);
+  assert.deepEqual(actions, [], 'a shortcut with no local recording must not send a cancel command');
+  assert.equal(event.defaultPrevented, false, 'an inactive cancellation shortcut must leave the key available to the page');
 }
 
 actions.length = 0;
@@ -205,7 +215,7 @@ for (const mode of ['region', 'full']) for (const outcome of ['stop', 'cancel', 
   assert.equal(commands.length, 1, 'pending start must finish before stop is sent');
   const startReply = replies.shift();
   if (outcome === 'rejection') startReply.reject(Error('start failed'));
-  else startReply.resolve(outcome === 'failure' ? { ok: false, error: 'start failed' } : { ok: true });
+  else startReply.resolve(outcome === 'failure' ? { ok: false, error: 'start failed' } : { ok: true, data: { recordingId: 'started' } });
   await new Promise(resolve => setImmediate(resolve));
   if (['failure', 'rejection'].includes(outcome)) {
     assert.equal(commands.length, 1, 'failed starts must discard pending stop/cancel');

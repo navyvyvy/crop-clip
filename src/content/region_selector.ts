@@ -724,7 +724,7 @@ function prepareEncoderDuringPlayback(event?: Event): void {
   void checkDirectRecordingEncoder().catch(() => {});
 }
 
-async function runRecordingCommand(type: RecordingControlCommand): Promise<void> {
+async function runRecordingCommand(type: RecordingControlCommand, recordingId?: string): Promise<void> {
   if (recordingCommandInFlight) {
     const starting = recordingCommandInFlight === "START_RECORDING" || recordingCommandInFlight === "START_FULL_RECORDING";
     if (starting && (type === recordingCommandInFlight || type === "STOP_RECORDING" || type === "CANCEL_RECORDING")) {
@@ -743,8 +743,10 @@ async function runRecordingCommand(type: RecordingControlCommand): Promise<void>
     return;
   }
 
+  if (type === "CANCEL_RECORDING" && !recordingId) return;
   recordingCommandInFlight = type;
   let succeeded = false;
+  let startedRecordingId: string | undefined;
   try {
     syncRecordingCommandButtons();
     showPlayerFeedback(type === "STOP_RECORDING" ? "녹화를 종료하고 저장 중입니다."
@@ -752,17 +754,22 @@ async function runRecordingCommand(type: RecordingControlCommand): Promise<void>
     const video = type === "START_FULL_RECORDING" ? findPrimaryVideoElement() : null;
     const message: RecordingControlMessage = type === "START_FULL_RECORDING" && video
       ? { type, playback: { src: video.currentSrc } }
-      : { type };
+      : type === "CANCEL_RECORDING" ? { type, recordingId } : { type };
     const response = type === "STOP_RECORDING" && getDirectRecording()
       ? await stopDirectRecording()
-      : await sendRuntimeMessage(message);
+      : await sendRuntimeMessage<{ recordingId: string }>(message);
     if (!response.ok) throw new Error(response.error);
+    if (type === "START_RECORDING" || type === "START_FULL_RECORDING") {
+      startedRecordingId = response.data?.recordingId;
+    }
     succeeded = true;
   } finally {
     const pending = pendingRecordingTerminalCommand;
     pendingRecordingTerminalCommand = null;
     recordingCommandInFlight = null;
-    if (succeeded && pending) await runRecordingCommand(pending);
+    if (succeeded && pending && (pending !== "CANCEL_RECORDING" || startedRecordingId)) {
+      await runRecordingCommand(pending, startedRecordingId);
+    }
     else syncRecordingCommandButtons();
   }
 }
@@ -778,8 +785,14 @@ async function toggleRecording(full = false): Promise<void> {
   await runRecordingCommand(type);
 }
 
-async function cancelRecording(): Promise<void> {
-  await runRecordingCommand("CANCEL_RECORDING");
+async function cancelRecording(event?: KeyboardEvent): Promise<void> {
+  const starting = recordingCommandInFlight === "START_RECORDING" || recordingCommandInFlight === "START_FULL_RECORDING";
+  const recording = getDirectRecording();
+  if (!starting && (recordingCommandInFlight || currentRecordingState.recordingElsewhere
+    || !recording || recording.stopRequested)) return;
+
+  event?.preventDefault();
+  await runRecordingCommand("CANCEL_RECORDING", recording?.recordingId);
 }
 
 function sendRuntimeMessage<T = undefined>(message: RuntimeMessage): Promise<MessageResponse<T>> {
@@ -1988,20 +2001,19 @@ function handlePlayerScreenshotActivation(event: MouseEvent): void {
   void captureFullScreenshot();
 }
 
-function seekPrimaryVideo(deltaSeconds: number): void {
+function seekPrimaryVideo(deltaSeconds: number): boolean {
   const video = findPrimaryVideoElement();
-  if (!video) {
-    window.alert("이동할 비디오를 찾지 못했습니다.");
-    return;
-  }
+  if (!video || video.readyState < HTMLMediaElement.HAVE_METADATA) return false;
 
   const previousTime = video.currentTime;
   const seekable = video.seekable;
   const start = seekable.length ? seekable.start(0) : 0;
   const end = seekable.length ? seekable.end(seekable.length - 1) : video.duration;
-  video.currentTime = clamp(previousTime + deltaSeconds, start, Number.isFinite(end) ? end : Infinity);
+  if (!Number.isFinite(end) || end <= start) return false;
+  video.currentTime = clamp(previousTime + deltaSeconds, start, end);
   const movedSeconds = Number((video.currentTime - previousTime).toFixed(1));
   showPlayerFeedback(`${movedSeconds > 0 ? "+" : ""}${movedSeconds}초`);
+  return true;
 }
 
 function handlePlayerToolActivation(event: MouseEvent): void {
@@ -2368,13 +2380,12 @@ function handleShortcut(event: KeyboardEvent): void {
     return;
   }
 
-  if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || isEditableShortcutTarget(event.target)) {
+  if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey || isEditableShortcutTarget(event.target)) {
     return;
   }
 
   if (seekEnabled && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-    event.preventDefault();
-    seekPrimaryVideo(event.key === "ArrowLeft" ? -seekSeconds : seekSeconds);
+    if (seekPrimaryVideo(event.key === "ArrowLeft" ? -seekSeconds : seekSeconds)) event.preventDefault();
     return;
   }
 
@@ -2415,8 +2426,7 @@ function handleShortcut(event: KeyboardEvent): void {
     event.preventDefault();
     void toggleRecording().catch((error: Error) => window.alert(error.message));
   } else if (key === shortcutKeys.cancelRecording) {
-    event.preventDefault();
-    void cancelRecording().catch((error: Error) => window.alert(error.message));
+    void cancelRecording(event).catch((error: Error) => window.alert(error.message));
   } else if (key === shortcutKeys.regionScreenshot) {
     event.preventDefault();
     void captureRegionScreenshot();

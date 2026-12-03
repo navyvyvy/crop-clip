@@ -93,6 +93,7 @@ type ToggleSetting = { [Key in keyof Settings]: Settings[Key] extends boolean ? 
 
 const toggleInputNames = {
   enableOriginalStreamRecording: "original-stream-mode",
+  originalStreamUnlimited: "original-stream-unlimited",
   showRecordingSize: "recording-size-mode",
   enable60fps: "fps-mode",
   allowMutedRecording: "muted-recording-mode",
@@ -356,7 +357,8 @@ function renderState(): void {
   elements.resetSettingsButton.disabled = isRecording || sendingCommand;
 
   for (const control of controlsLockedDuringRecording) {
-    control.disabled = isRecording;
+    control.disabled = isRecording || (control instanceof HTMLInputElement
+      && control.name === toggleInputNames.originalStreamUnlimited && !appState.settings.enableOriginalStreamRecording);
   }
   const hevcFormatAvailable = appState.settings.outputFormat === RECORDING_FORMAT.mp4;
   elements.hevcCodecLabel.title = hevcFormatAvailable ? "" : "저장 형식을 MP4로 선택하세요.";

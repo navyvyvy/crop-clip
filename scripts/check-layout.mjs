@@ -69,7 +69,7 @@ assert.match(serviceWorkerText, /await checkpointStores\.get\(recordingId\)/);
 assert.match(serviceWorkerText, /async function recoverRecording\(recordingId: string, endedAt: number\): Promise<boolean>/);
 assert.match(serviceWorkerText, /state\.status === RECORDING_STATUS\.completed && state\.recordingId === recordingId/);
 assert.match(serviceWorkerText, /previousState\.status === RECORDING_STATUS\.completed && previousState\.recordingId === recording\.id/);
-assert.match(serviceWorkerText, /recoverResultAfterTabExit\(tabId, removeInfo\.isWindowClosing\)/);
+assert.match(serviceWorkerText, /finishResultAfterTabExit\(tabId\)/);
 assert.match(serviceWorkerText, /state\.status === RECORDING_STATUS\.completed\) \{\s*await ensureCompletedRecordingResult/);
 assert.match(serviceWorkerText, /chunk\.index !== index \+ 1/);
 assert.match(serviceWorkerText, /chunks\.at\(-1\)\?\.completesBlob === false/);

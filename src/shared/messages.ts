@@ -8,7 +8,7 @@ export type RecordingControlMessage =
   | { type: "START_FULL_RECORDING"; playback?: PlaybackSource }
   | { type: "START_RECORDING" }
   | { type: "STOP_RECORDING"; recordingId?: string }
-  | { type: "CANCEL_RECORDING" };
+  | { type: "CANCEL_RECORDING"; recordingId?: string };
 
 export type PopupCommand =
   | RecordingControlMessage

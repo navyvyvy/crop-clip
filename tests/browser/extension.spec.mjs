@@ -402,6 +402,11 @@ test('MP4 recording, splitting, speed, GIF and frame exports work', async ({ ext
   await result.keyboard.press('Space');
   await expect(preview).toHaveJSProperty('paused', true);
   await expect(preview).toHaveJSProperty('muted', true);
+  const handledModifiedSpace = await result.evaluate(() => !document.body.dispatchEvent(new KeyboardEvent('keydown', {
+    key: ' ', code: 'Space', ctrlKey: true, bubbles: true, cancelable: true,
+  })));
+  expect(handledModifiedSpace, 'leave browser and input-method shortcuts untouched').toBe(false);
+  await expect(preview).toHaveJSProperty('paused', true);
   const splitValue = result.getByRole('spinbutton', { name: '나누기 값' });
   await splitValue.focus();
   await result.keyboard.press('m');
@@ -1014,6 +1019,52 @@ test('result delivery reuses its tab after a failed state write', async ({ exten
   expect(context.pages().filter(page => page.url().includes('result/result.html?id=delivery-test'))).toHaveLength(1);
 });
 
+test('closing an automatic result during loading or download does not reopen it', async ({ extension }) => {
+  test.setTimeout(90_000);
+  const { context, worker, page } = extension;
+  await prepareVideo(page);
+  const bytes = await page.locator('video').evaluate(async video => Array.from(new Uint8Array(await (await fetch(video.src)).arrayBuffer())));
+  const seed = await context.newPage();
+  await seed.goto(`chrome-extension://${new URL(worker.url()).host}/popup/popup.html`);
+  await context.addInitScript(() => {
+    if (location.protocol !== 'chrome-extension:' || location.pathname !== '/result/result.html') return;
+    const id = new URLSearchParams(location.search).get('id');
+    if (id === 'closed-loading') {
+      chrome.storage.local.get = () => new Promise(() => { window.closePhase = 'loading'; });
+    } else if (id === 'closed-download') {
+      chrome.downloads.download = () => new Promise(() => { window.closePhase = 'download'; });
+    }
+  });
+  for (const phase of ['loading', 'download']) {
+    const id = `closed-${phase}`;
+    await seed.evaluate(async ({ id, bytes }) => {
+      const { putPart, putRecording } = await import('/shared/idb.js');
+      const blob = new Blob([Uint8Array.from(bytes)], { type: 'video/webm' });
+      const createdAt = Date.now();
+      await putPart({ id: `${id}:part:001`, recordingId: id, index: 1, filename: 'clip.webm', mimeType: blob.type,
+        extension: 'webm', size: blob.size, blob, createdAt });
+      await putRecording({ id, createdAt, endedAt: createdAt + 3000, totalSize: blob.size, actualExtension: 'webm' });
+      await chrome.storage.local.set({
+        settings: { enableAutoDownloadRecording: true, autoFocusResult: true },
+        recordingState: { status: 'completed', recordingId: id },
+      });
+    }, { id, bytes });
+    const opened = context.waitForEvent('page');
+    await worker.evaluate(() => chrome.alarms.create('open-recording-result', { when: Date.now() }));
+    const result = await opened;
+    await expect.poll(() => result.evaluate(() => window.closePhase)).toBe(phase);
+    await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.resultTabId)).toEqual(expect.any(Number));
+    await result.close();
+    await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.status)).toBe('idle');
+    await expect.poll(() => worker.evaluate(async id => (await chrome.alarms.get(`delete-recording:${id}`))?.scheduledTime ?? 0, id)).toBeGreaterThan(Date.now());
+    expect(await seed.evaluate(async id => {
+      const { getRecording } = await import('/shared/idb.js');
+      return Boolean(await getRecording(id));
+    }, id)).toBe(true);
+    expect(context.pages().filter(tab => tab.url().includes(`result/result.html?id=${id}`))).toHaveLength(0);
+  }
+});
+
 test('automatic download with missing data shows the error and unlocks recording', async ({ extension }) => {
   const { context, worker } = extension;
   await context.addInitScript(() => {
@@ -1316,11 +1367,12 @@ test('delayed starts preserve stop/cancel intent and respond immediately', async
   })()`);
   await content(() => {
     const original = chrome.runtime.sendMessage.bind(chrome.runtime);
-    window.__cropClipTest = { commands: [], replies: [], errors: [] };
+    window.__cropClipTest = { commands: [], replies: [], errors: [], cancelledId: null };
     window.alert = message => window.__cropClipTest.errors.push(message);
     chrome.runtime.sendMessage = (message, callback) => {
       if (['START_RECORDING', 'START_FULL_RECORDING', 'STOP_RECORDING', 'CANCEL_RECORDING'].includes(message.type)) {
         window.__cropClipTest.commands.push(message.type);
+        if (message.type === 'CANCEL_RECORDING') window.__cropClipTest.cancelledId = message.recordingId;
         window.__cropClipTest.replies.push(callback);
       } else return original(message, callback);
     };
@@ -1340,8 +1392,11 @@ test('delayed starts preserve stop/cancel intent and respond immediately', async
       await page.evaluate(code => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', code, bubbles: true })), code);
       if (terminal === 'CANCEL_RECORDING') await page.keyboard.press('c');
       expect(await content(() => window.__cropClipTest.commands)).toEqual([start]);
-      await content(() => window.__cropClipTest.replies.shift()({ ok: true }));
+      await content(() => window.__cropClipTest.replies.shift()({ ok: true, data: { recordingId: 'queued-recording' } }));
       await expect.poll(() => content(() => window.__cropClipTest.commands)).toEqual([start, terminal]);
+      if (terminal === 'CANCEL_RECORDING') {
+        expect(await content(() => window.__cropClipTest.cancelledId)).toBe('queued-recording');
+      }
       await expect(button).toHaveAttribute('aria-label', terminal === 'STOP_RECORDING' ? /저장 중/ : /취소 중/);
       await content(() => window.__cropClipTest.replies.shift()({ ok: true }));
       await expect(button).toHaveAttribute('aria-busy', 'false');

@@ -44,6 +44,7 @@ export interface Settings {
   enable60fps: boolean;
   allowMutedRecording: boolean;
   enableOriginalStreamRecording: boolean;
+  originalStreamUnlimited: boolean;
   showRecordingSize: boolean;
   enableMultiRegion: boolean;
   multiRegionMaxCount: number;
@@ -186,6 +187,7 @@ export const DEFAULT_SETTINGS: Settings = {
   enable60fps: false,
   allowMutedRecording: false,
   enableOriginalStreamRecording: false,
+  originalStreamUnlimited: false,
   showRecordingSize: false,
   enableMultiRegion: false,
   multiRegionMaxCount: DEFAULT_MULTI_REGION_COUNT,

@@ -37,6 +37,9 @@ const repairedShortcuts = normalizeSettings({ shortcutKeys: { selectRegion: 'r',
 assert.equal(repairedShortcuts.selectRegion, 'r');
 assert.equal(new Set(Object.values(repairedShortcuts)).size, Object.keys(repairedShortcuts).length);
 assert.equal(normalizeSettings({}).showRecordingSize, false);
+assert.equal(normalizeSettings({}).originalStreamUnlimited, false);
+assert.equal(normalizeSettings({ originalStreamUnlimited: true }).originalStreamUnlimited, true);
+assert.equal(normalizeSettings({ originalStreamUnlimited: 'true' }).originalStreamUnlimited, false);
 assert.equal(normalizeSettings({ showRecordingSize: true }).showRecordingSize, true);
 assert.equal(normalizeSettings({ enableAutoDownloadRecording: true }).autoFocusResult, true);
 assert.equal(normalizeSettings({ autoFocusResult: false, keepResultOpenOnAutoDownload: true }).autoFocusResult, false);

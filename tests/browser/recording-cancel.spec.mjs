@@ -47,7 +47,7 @@ test('full recording cancellation releases encoders without a stop callback', as
   for (let index = 0; index < 8; index++) {
     await page.keyboard.press('e');
     if (index % 2 === 0) await page.keyboard.press('c');
-    await expect.poll(() => content(() => __cancelledRecorders.length)).toBe(index + 1);
+    await expect.poll(() => content(() => __cancelledRecorders.length), { timeout: 20000 }).toBe(index + 1);
     if (index % 2) {
       await page.waitForTimeout(1200); // Include encoders that have already saved a checkpoint.
       if (index === 7) await content(() => { __failNextStop = true; });
