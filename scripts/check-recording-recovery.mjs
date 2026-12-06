@@ -11,11 +11,19 @@ function fixture(options = {}) {
   let chunks = [1, 2].map(index => ({ id: `chunk${index}`, recordingId: 'clip', index, mimeType: 'video/webm', extension: 'webm', baseName: 'clip', createdAt: 0, capturedAt: index * 1000, completesBlob: true, blob: new Blob(['saved']) }));
   if (options.awaitingFirstChunk) chunks = [];
   const parts = [], results = [], deleted = [];
+  const session = new Map();
   let recording;
   const env = {
     RECORDING_MODE, STARTUP_TRIM_MIN_SECONDS, STARTUP_TRIM_MAX_SECONDS,
     chrome: {
-      storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+      storage: {
+        local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+        session: {
+          get: async key => ({ [key]: session.get(key) }),
+          set: async values => { for (const [key, value] of Object.entries(values)) session.set(key, value); },
+          remove: async key => { session.delete(key); },
+        },
+      },
       alarms: { create: async () => {}, clear: async () => {} },
       runtime: {
         getURL: path => `chrome-extension://test/${path}`, ContextType: { TAB: 'TAB' },
@@ -28,8 +36,12 @@ function fixture(options = {}) {
       },
     },
     loadRecordingState: async () => state,
-    loadAppState: async () => ({ recordingState: state, settings: { autoFocusResult: true, enableAutoDownloadRecording: false } }),
+    loadAppState: async () => ({ recordingState: state, settings: { autoFocusResult: true, enableAutoDownloadRecording: options.autoDownload === true } }),
     saveRecordingState: async next => {
+      if (next.resultTabId !== undefined && options.failResultTabId) {
+        options.failResultTabId = false;
+        throw new Error('Temporary result tab ID write failure');
+      }
       if (next.status === 'idle' && options.failResultState) {
         options.failResultState = false;
         throw new Error('Temporary state write failure');
@@ -50,13 +62,14 @@ function fixture(options = {}) {
     const RECORDING_STATUS = { idle: 'idle', recording: 'recording', completed: 'completed', error: 'error' };
     const checkpointStores = new Map(), recordingTerminalOperations = new Map();
     let resultTabLaunchPromise = null;
+    let launchedResultTab;
     const MILLISECONDS_PER_SECOND = 1000, SECONDS_PER_MINUTE = 60, SECONDS_PER_HOUR = 3600;
     const DELETE_AFTER_MINUTES = 10, DELETE_ALARM_PREFIX = 'delete:', RESULT_TAB_RETRY_ALARM = 'retry';
     const RESULT_TAB_CREATE_ATTEMPTS = 3, RESULT_TAB_RETRY_DELAY_MS = 0, RESULT_TAB_RETRY_ALARM_DELAY_MINUTES = 0.5;
     const RECOVERY_FINALIZE_ATTEMPTS = 3, CHECKPOINT_FINALIZE_DELAY_MS = 0;
     const ok = data => ({ ok: true, data }), fail = error => ({ ok: false, error });
     ${code}
-    return { storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult, finishResultAfterTabExit };
+    return { storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult, finishResultAfterTabExit, restartResultWorker() { launchedResultTab = undefined; } };
   `)(env);
   return { api, parts, results, deleted, options, get chunks() { return chunks; }, get recording() { return recording; }, get state() { return state; }, set state(next) { state = next; } };
 }
@@ -239,6 +252,34 @@ test('closing the automatic-download result releases the recording without openi
 test('an automatic-download result that is already closed is not reopened by a retry', async () => {
   const f = fixture();
   f.state = { status: 'completed', recordingId: 'clip', tabId: 7, resultTabId: 8 };
+  assert.equal(await f.api.ensureCompletedRecordingResult(), true);
+  assert.equal(f.state.status, 'idle');
+  assert.deepEqual(f.results, []);
+  assert.deepEqual(f.deleted, []);
+});
+
+test('closing a result whose tab ID could not be saved does not reopen it', async () => {
+  const f = fixture({ autoDownload: true, failResultTabId: true });
+  f.state = { status: 'completed', recordingId: 'clip', tabId: 7 };
+  assert.equal(await f.api.ensureCompletedRecordingResult(), false);
+  assert.equal(f.results.length, 1);
+  assert.equal(f.state.resultTabId, undefined);
+  f.results.pop();
+  await f.api.finishResultAfterTabExit(8);
+  assert.equal(await f.api.ensureCompletedRecordingResult(), true);
+  assert.equal(f.state.status, 'idle');
+  assert.deepEqual(f.results, []);
+  assert.deepEqual(f.deleted, []);
+});
+
+test('closing a pending result after the worker loses its memory does not reopen it', async () => {
+  const f = fixture({ autoDownload: true, failResultTabId: true });
+  f.state = { status: 'completed', recordingId: 'clip', tabId: 7 };
+  assert.equal(await f.api.ensureCompletedRecordingResult(), false);
+  assert.equal(f.state.resultTabId, undefined);
+  f.api.restartResultWorker();
+  f.results.pop();
+  await f.api.finishResultAfterTabExit(8);
   assert.equal(await f.api.ensureCompletedRecordingResult(), true);
   assert.equal(f.state.status, 'idle');
   assert.deepEqual(f.results, []);

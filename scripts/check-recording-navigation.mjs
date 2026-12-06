@@ -82,11 +82,15 @@ for (const [autoFocusResult, enableAutoSplitRecording] of [[true, true], [true, 
     const open = new Function("chrome", "loadAppState", "loadRecordingState", "saveRecordingState", `
       const RECORDING_STATUS = { completed: 'completed', idle: 'idle' }, RESULT_TAB_RETRY_ALARM = 'retry';
       const RESULT_TAB_CREATE_ATTEMPTS = 3, RESULT_TAB_RETRY_DELAY_MS = 200, RESULT_TAB_RETRY_ALARM_DELAY_MINUTES = 0.5;
-      const delay = async () => {}, scheduleRecordingDeletion = async () => {};
+      let launchedResultTab;
+      const delay = async () => {}, scheduleRecordingDeletion = async () => {}, ok = () => ({ ok: true });
       ${ts.transpile(file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'findRecordingResultTab').getText(file), { target: ts.ScriptTarget.ES2022 })}
+      ${ts.transpile(file.statements.filter(node => ts.isFunctionDeclaration(node) && ['getResultTabSessionKey', 'getLaunchedResultTabId'].includes(node.name?.text)).map(node => node.getText(file)).join('\n'), { target: ts.ScriptTarget.ES2022 })}
+      ${ts.transpile(file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'finishResultDelivery').getText(file), { target: ts.ScriptTarget.ES2022 })}
       ${ts.transpile(openSource.getText(file), { target: ts.ScriptTarget.ES2022 })}
       return openCompletedRecordingResult;
     `)({ runtime: { getURL: path => path, ContextType: { TAB: 'TAB' }, getContexts: async () => [] }, alarms: { clear: async () => {}, create: async () => {} },
+      storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
       tabs: { create: async options => { created.push(options); if (created.length === 1) throw new Error("retry"); return { id: 9 }; } },
     }, async () => ({ recordingState: state, settings: { autoFocusResult, enableAutoDownloadRecording, enableAutoSplitRecording } }), async () => state, async value => { state = value; });
     assert.equal(await open(), true);

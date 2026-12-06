@@ -19,6 +19,7 @@ const RESULT_TAB_RETRY_ALARM_DELAY_MINUTES = 0.5;
 let recordingStartInFlight = false;
 let pendingRegionWrite = Promise.resolve();
 let resultTabLaunchPromise: Promise<boolean> | null = null;
+let launchedResultTab: { recordingId: string; tabId: number } | undefined;
 const checkpointStores = new Map<string, Promise<void>>();
 const recordingTerminalOperations = new Map<string, Promise<void>>();
 
@@ -122,6 +123,18 @@ async function findRecordingResultTab(recordingId: string): Promise<number | und
     const candidate = context.documentUrl;
     return candidate?.startsWith(`${resultPage}?`) && new URL(candidate).searchParams.get("id") === recordingId;
   })?.tabId;
+}
+
+function getResultTabSessionKey(recordingId: string): string {
+  return `result-tab:${recordingId}`;
+}
+
+async function getLaunchedResultTabId(recordingId: string): Promise<number | undefined> {
+  if (launchedResultTab?.recordingId === recordingId) return launchedResultTab.tabId;
+  const key = getResultTabSessionKey(recordingId);
+  const values: Record<string, unknown> = await chrome.storage.session.get(key).catch(() => ({}));
+  const tabId = values[key];
+  return typeof tabId === "number" ? tabId : undefined;
 }
 
 async function handleRecordingDeletion(recordingId: string): Promise<void> {
@@ -509,6 +522,7 @@ async function completeRecording(recording: RecordingRecord): Promise<MessageRes
 async function openCompletedRecordingResult(): Promise<boolean> {
   const { recordingState, settings } = await loadAppState();
   if (recordingState.status !== RECORDING_STATUS.completed || !recordingState.recordingId) {
+    launchedResultTab = undefined;
     await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
     return true;
   }
@@ -525,10 +539,14 @@ async function openCompletedRecordingResult(): Promise<boolean> {
     // State persistence can fail after creation. Find the actual result across retries
     // and worker restarts, and ignore tabs that have navigated away from this recording.
     let resultTabId = await findRecordingResultTab(recordingState.recordingId);
-    if (resultTabId === undefined && recordingState.resultTabId !== undefined
-      && !(await chrome.tabs.query({})).some(tab => tab.id === recordingState.resultTabId)) {
-      await finishResultDelivery(recordingState.recordingId);
-      return true;
+    const knownTabId = await getLaunchedResultTabId(recordingState.recordingId) ?? recordingState.resultTabId;
+    if (resultTabId === undefined && knownTabId !== undefined) {
+      const tab = (await chrome.tabs.query({})).find(tab => tab.id === knownTabId);
+      if (!tab) {
+        await finishResultDelivery(recordingState.recordingId);
+        return true;
+      }
+      if (tab.pendingUrl === url || tab.url === url) resultTabId = knownTabId;
     }
     for (let attempt = 0; resultTabId === undefined && attempt < RESULT_TAB_CREATE_ATTEMPTS; attempt += 1) {
       try {
@@ -540,13 +558,15 @@ async function openCompletedRecordingResult(): Promise<boolean> {
       }
     }
     if (resultTabId !== undefined) {
+      launchedResultTab = { recordingId: recordingState.recordingId, tabId: resultTabId };
+      await chrome.storage.session.set({ [getResultTabSessionKey(recordingState.recordingId)]: resultTabId }).catch(() => {});
       const latestState = await loadRecordingState();
       if (latestState.status === RECORDING_STATUS.completed && latestState.recordingId === recordingState.recordingId) {
         if (settings.enableAutoDownloadRecording) {
           await saveRecordingState({ ...latestState, resultTabId });
         } else {
-          await saveRecordingState({ status: RECORDING_STATUS.idle });
-          await scheduleRecordingDeletion(recordingState.recordingId).catch(() => {});
+          await finishResultDelivery(recordingState.recordingId);
+          return true;
         }
       }
       await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
@@ -578,6 +598,8 @@ async function finishResultDelivery(recordingId: string): Promise<MessageRespons
     await scheduleRecordingDeletion(recordingId).catch(() => {});
     await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
   }
+  if (launchedResultTab?.recordingId === recordingId) launchedResultTab = undefined;
+  await chrome.storage.session.remove(getResultTabSessionKey(recordingId)).catch(() => {});
   return ok();
 }
 
@@ -750,7 +772,9 @@ async function recoverRecordingAfterTabExit(tabId: number): Promise<void> {
 async function finishResultAfterTabExit(tabId: number): Promise<void> {
   await resultTabLaunchPromise?.catch(() => {});
   const state = await loadRecordingState();
-  if (state.status === RECORDING_STATUS.completed && state.resultTabId === tabId && state.recordingId) {
+  if (state.status !== RECORDING_STATUS.completed || !state.recordingId) return;
+  const knownTabId = await getLaunchedResultTabId(state.recordingId) ?? state.resultTabId;
+  if (knownTabId === tabId) {
     await finishResultDelivery(state.recordingId);
   }
 }

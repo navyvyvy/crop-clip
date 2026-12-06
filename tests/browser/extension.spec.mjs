@@ -1029,14 +1029,14 @@ test('closing an automatic result during loading or download does not reopen it'
   await context.addInitScript(() => {
     if (location.protocol !== 'chrome-extension:' || location.pathname !== '/result/result.html') return;
     const id = new URLSearchParams(location.search).get('id');
-    if (id === 'closed-loading') {
+    if (id?.startsWith('closed-loading')) {
       chrome.storage.local.get = () => new Promise(() => { window.closePhase = 'loading'; });
     } else if (id === 'closed-download') {
       chrome.downloads.download = () => new Promise(() => { window.closePhase = 'download'; });
     }
   });
-  for (const phase of ['loading', 'download']) {
-    const id = `closed-${phase}`;
+  for (const { phase, failTabWrite = false } of [{ phase: 'loading' }, { phase: 'loading', failTabWrite: true }, { phase: 'download' }]) {
+    const id = `closed-${phase}${failTabWrite ? '-write-failure' : ''}`;
     await seed.evaluate(async ({ id, bytes }) => {
       const { putPart, putRecording } = await import('/shared/idb.js');
       const blob = new Blob([Uint8Array.from(bytes)], { type: 'video/webm' });
@@ -1049,11 +1049,28 @@ test('closing an automatic result during loading or download does not reopen it'
         recordingState: { status: 'completed', recordingId: id },
       });
     }, { id, bytes });
+    if (failTabWrite) {
+      await worker.evaluate(() => {
+        const set = chrome.storage.local.set.bind(chrome.storage.local);
+        chrome.storage.local.set = items => {
+          if (items.recordingState?.resultTabId !== undefined) {
+            chrome.storage.local.set = set;
+            throw new Error('Could not persist the result tab ID');
+          }
+          return set(items);
+        };
+      });
+    }
     const opened = context.waitForEvent('page');
     await worker.evaluate(() => chrome.alarms.create('open-recording-result', { when: Date.now() }));
     const result = await opened;
     await expect.poll(() => result.evaluate(() => window.closePhase)).toBe(phase);
-    await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.resultTabId)).toEqual(expect.any(Number));
+    if (failTabWrite) {
+      await expect.poll(() => worker.evaluate(async () => (await chrome.alarms.get('open-recording-result'))?.scheduledTime ?? 0)).toBeGreaterThan(Date.now() + 1000);
+      expect(await worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.resultTabId)).toBeUndefined();
+    } else {
+      await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.resultTabId)).toEqual(expect.any(Number));
+    }
     await result.close();
     await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.status)).toBe('idle');
     await expect.poll(() => worker.evaluate(async id => (await chrome.alarms.get(`delete-recording:${id}`))?.scheduledTime ?? 0, id)).toBeGreaterThan(Date.now());

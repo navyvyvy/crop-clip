@@ -380,9 +380,9 @@ test('large original survives disk errors and a closed result without a RAM fall
     const ffmpeg = await loadFfmpeg(() => {});
     try {
       const code = await ffmpeg.exec([
-        '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30:duration=4',
-        '-f', 'lavfi', '-i', 'sine=duration=4',
-        '-c:v', 'libx264', '-c:a', 'aac', '-movflags', '+frag_keyframe+empty_moov', 'source.mp4',
+        '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=8:duration=308',
+        '-f', 'lavfi', '-i', 'sine=sample_rate=16000:duration=308',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '16', '-c:a', 'aac', '-movflags', '+frag_keyframe+empty_moov', 'source.mp4',
       ]);
       if (code !== 0) throw Error('Could not generate original fixture');
       const video = await readFfmpegBlob(ffmpeg, 'source.mp4', 'video/mp4');
@@ -451,6 +451,64 @@ test('large original survives disk errors and a closed result without a RAM fall
       }
     }
   }
+  await context.addInitScript(id => {
+    const params = new URLSearchParams(location.search);
+    if (params.get('id') !== id || !params.has('autoDownload')) return;
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (message, ...args) {
+      if (message.type === 'EXEC') {
+        window.pendingLargeResult = true;
+        return;
+      }
+      return post.call(this, message, ...args);
+    };
+  }, source.id);
+  await result.evaluate(async id => {
+    const { getPartsByRecordingId, putPart } = await import('/shared/idb.js');
+    const [part] = await getPartsByRecordingId(id);
+    await putPart({ ...part, originalStreamEnd: 306 });
+    await chrome.storage.local.set({
+      settings: { enableAutoDownloadRecording: true, autoFocusResult: true },
+      recordingState: { status: 'completed', recordingId: id },
+    });
+  }, source.id);
+  await worker.evaluate(() => {
+    const set = chrome.storage.local.set.bind(chrome.storage.local);
+    chrome.storage.local.set = items => {
+      if (items.recordingState?.resultTabId !== undefined) {
+        chrome.storage.local.set = set;
+        throw new Error('Could not persist the result tab ID');
+      }
+      return set(items);
+    };
+  });
+  const cdp = await context.newCDPSession(result);
+  const versions = new Map();
+  cdp.on('ServiceWorker.workerVersionUpdated', ({ versions: updates }) => {
+    for (const version of updates) versions.set(version.versionId, version);
+  });
+  await cdp.send('ServiceWorker.enable');
+  const opened = context.waitForEvent('page');
+  await worker.evaluate(() => chrome.alarms.create('open-recording-result', { when: Date.now() }));
+  const pending = await opened;
+  await expect.poll(() => pending.evaluate(() => window.pendingLargeResult)).toBe(true);
+  await expect.poll(() => worker.evaluate(async () => (await chrome.alarms.get('open-recording-result'))?.scheduledTime ?? 0)).toBeGreaterThan(Date.now() + 1000);
+  expect(await worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.resultTabId)).toBeUndefined();
+  const activeVersion = () => Array.from(versions.values()).find(version => version.scriptURL === worker.url() && version.runningStatus === 'running');
+  await expect.poll(activeVersion).toBeDefined();
+  const { versionId } = activeVersion();
+  await cdp.send('ServiceWorker.stopWorker', { versionId });
+  await expect.poll(() => versions.get(versionId)?.runningStatus).toBe('stopped');
+  await pending.close();
+  await expect.poll(() => result.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.status)).toBe('idle');
+  expect(context.pages().filter(page => page.url().includes(`result/result.html?id=${source.id}`))).toHaveLength(0);
+  await checkSource(result);
+  await result.evaluate(async id => {
+    const { getPartsByRecordingId, putPart } = await import('/shared/idb.js');
+    const [part] = await getPartsByRecordingId(id);
+    await putPart({ ...part, originalStreamEnd: 3.25 });
+  }, source.id);
+
   await result.goto(url);
   await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30000 });
   await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeCloseTo(3, 1);

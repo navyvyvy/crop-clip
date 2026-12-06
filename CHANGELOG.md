@@ -1,6 +1,15 @@
 # 이전 변경 내역
 
 <details>
+<summary><strong>v0.4.2</strong></summary>
+
+- 화면 녹화 색상 개선 및 WebM 중간 끊김 보정 시 영상 재압축 제거
+- 방송 원본 저장 호환성 개선
+- 결과창 음소거 단축키 추가 (M·ㅡ)
+
+</details>
+
+<details>
 <summary><strong>v0.4.1</strong></summary>
 
 - 설정을 녹화·저장 및 분할·단축키 탭으로 정리했습니다.

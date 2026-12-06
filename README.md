@@ -52,6 +52,14 @@
 ## 패치노트
 
 <details open>
+<summary><strong>v0.4.5</strong></summary>
+
+- 자동 다운로드 대기창을 닫으면 다시 열리지 않도록 수정
+- 대용량 파일 준비 중 닫은 결과창은 백그라운드가 다시 시작돼도 다시 열리지 않도록 수정
+
+</details>
+
+<details>
 <summary><strong>v0.4.4</strong></summary>
 
 - 녹화를 시작한 탭에서만 취소 단축키가 동작하도록 수정
@@ -67,15 +75,6 @@
 - 치지직 타임머신에서 되감은 구간과 라이브 복귀 후 원본 저장 개선
 - WebM 초반 끊김을 보정할 때 녹화 시작점과 화질 유지
 - 팝업에서 패치노트 바로가기 추가
-
-</details>
-
-<details>
-<summary><strong>v0.4.2</strong></summary>
-
-- 화면 녹화 색상 개선 및 WebM 중간 끊김 보정 시 영상 재압축 제거
-- 방송 원본 저장 호환성 개선
-- 결과창 음소거 단축키 추가 (M·ㅡ)
 
 </details>
 
