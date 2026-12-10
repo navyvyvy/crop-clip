@@ -79,6 +79,7 @@ for (const [autoFocusResult, enableAutoSplitRecording] of [[true, true], [true, 
   for (const enableAutoDownloadRecording of [true, false]) {
     let state = { status: "completed", recordingId: "saved", tabId: 7 };
     const created = [];
+    const offscreen = [];
     const open = new Function("chrome", "loadAppState", "loadRecordingState", "saveRecordingState", `
       const RECORDING_STATUS = { completed: 'completed', idle: 'idle' }, RESULT_TAB_RETRY_ALARM = 'retry';
       const RESULT_TAB_CREATE_ATTEMPTS = 3, RESULT_TAB_RETRY_DELAY_MS = 200, RESULT_TAB_RETRY_ALARM_DELAY_MINUTES = 0.5;
@@ -89,11 +90,20 @@ for (const [autoFocusResult, enableAutoSplitRecording] of [[true, true], [true, 
       ${ts.transpile(file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'finishResultDelivery').getText(file), { target: ts.ScriptTarget.ES2022 })}
       ${ts.transpile(openSource.getText(file), { target: ts.ScriptTarget.ES2022 })}
       return openCompletedRecordingResult;
-    `)({ runtime: { getURL: path => path, ContextType: { TAB: 'TAB' }, getContexts: async () => [] }, alarms: { clear: async () => {}, create: async () => {} },
+    `)({ runtime: { getURL: path => path, ContextType: { TAB: 'TAB', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT' }, getContexts: async () => [] }, alarms: { clear: async () => {}, create: async () => {} },
+      offscreen: { createDocument: async options => offscreen.push(options), Reason: { BLOBS: 'BLOBS', WORKERS: 'WORKERS' } },
       storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
       tabs: { create: async options => { created.push(options); if (created.length === 1) throw new Error("retry"); return { id: 9 }; } },
     }, async () => ({ recordingState: state, settings: { autoFocusResult, enableAutoDownloadRecording, enableAutoSplitRecording } }), async () => state, async value => { state = value; });
     assert.equal(await open(), true);
+    if (enableAutoDownloadRecording && !autoFocusResult) {
+      assert.equal(created.length, 0);
+      assert.equal(offscreen.length, 1);
+      const params = new URL(offscreen[0].url, "https://example.test/").searchParams;
+      assert.equal(params.get("background"), "1");
+      assert.equal(params.has("autoSplit"), enableAutoSplitRecording);
+      continue;
+    }
     assert.equal(created.length, 2);
     assert.ok(created.every(tab => tab.active === autoFocusResult), "focus preference and automatic download must also apply to retries");
     const params = new URLSearchParams(created[1].url.split("?")[1]);
@@ -106,7 +116,8 @@ for (const [autoFocusResult, enableAutoSplitRecording] of [[true, true], [true, 
 
 const resultText = fs.readFileSync(new URL("../src/result/result.ts", import.meta.url), "utf8");
 const resultFile = ts.createSourceFile("result.ts", resultText, ts.ScriptTarget.Latest, true);
-const activationListener = resultFile.statements.find(node => ts.isExpressionStatement(node)
+const tabsGuard = resultFile.statements.find(node => ts.isIfStatement(node) && node.expression.getText(resultFile) === "chrome.tabs");
+const activationListener = tabsGuard.thenStatement.statements.find(node => ts.isExpressionStatement(node)
   && ts.isCallExpression(node.expression) && node.expression.expression.getText(resultFile) === "chrome.tabs.onActivated.addListener");
 const tab = { id: 9, windowId: 1, active: true };
 const onActivated = new Function("resultTab", `return ${ts.transpile(activationListener.expression.arguments[0].getText(resultFile), { target: ts.ScriptTarget.ES2022 })}`)(tab);

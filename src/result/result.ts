@@ -1,6 +1,6 @@
 import { canvasToBlob } from "../shared/canvas.js";
 import { MEDIA_SEEK_TOLERANCE_SECONDS, MediaEventTimeoutError, createObjectUrlSource, releaseVideoSource, getPartSource, pickRecorderMimeType, waitForMediaEvent, hydratePart, loadVideoForPart, seekVideo, recordVideoRange, type LoadedPart } from "./media.js";
-import { downloadSource, downloadSourcesSequentially, downloadSourcesAndConfirm } from "./downloads.js";
+import { downloadSource, downloadSourcesSequentially, downloadSourcesAndConfirm, sendBackgroundResult } from "./downloads.js";
 import { capMp4PlaybackDuration } from "./mp4_duration.js";
 import { readMp4VideoCodec } from "../shared/mp4_boxes.js";
 import { loadFfmpeg, releaseFfmpeg, deleteFfmpegFile, clearFfmpegOutputs, readFfmpegBlob, type FfmpegLike } from "./ffmpeg.js";
@@ -36,6 +36,7 @@ import { RECORDING_FORMAT, SPLIT_COUNTS, STANDARD_RECORDING_FRAME_RATE, STARTUP_
 
 const params = new URLSearchParams(location.search);
 const recordingId = params.get("id") ?? "";
+const backgroundResult = params.get("background") === "1";
 const sourceTabId = Number(params.get("sourceTabId") ?? "");
 const autoDownloadRecording = params.get("autoDownload") === "1";
 const autoSplitRecording = params.get("autoSplit") === "1";
@@ -48,10 +49,12 @@ let restoreSourceTabOnClose = showResult;
 let allowRecordingDeletion = !autoDownloadRecording;
 // During pagehide the tab may already be gone, so track activity before closing.
 let resultTab: chrome.tabs.Tab | undefined;
-void chrome.tabs.getCurrent().then(tab => { resultTab = tab; }).catch(() => {});
-chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
-  if (resultTab?.windowId === windowId) resultTab.active = resultTab.id === tabId;
-});
+if (chrome.tabs) {
+  void chrome.tabs.getCurrent().then(tab => { resultTab = tab; }).catch(() => {});
+  chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    if (resultTab?.windowId === windowId) resultTab.active = resultTab.id === tabId;
+  });
+}
 
 const elements = {
   resultLoading: document.getElementById("result-loading") as HTMLDivElement,
@@ -403,6 +406,11 @@ async function createEditWorkspace(recordingId: string) {
   }
 }
 
+function getWebmMuxer(part: LoadedPart): "webm" | "matroska" {
+  // H.264 recordings need Matroska to preserve the existing video packets.
+  return /\b(?:vp8|vp9|av1)\b/i.test(part.mimeType) ? "webm" : "matroska";
+}
+
 async function convertPartWithFfmpeg(part: LoadedPart, outputFormat: ConvertFormat, optimizeSeeking = false, range?: TimeRange, disk?: FileSystemDirectoryHandle): Promise<{ source: Blob; filename: string }> {
   return withFfmpegInput(part, async (ffmpeg, inputName) => {
     const outputName = `output.${outputFormat}`;
@@ -416,7 +424,7 @@ async function convertPartWithFfmpeg(part: LoadedPart, outputFormat: ConvertForm
           "-i", inputName,
           "-map", "0",
           "-c", "copy",
-          ...(optimizeSeeking && outputFormat === RECORDING_FORMAT.webm ? ["-cues_to_front", "1", "-f", "matroska"] : []),
+          ...(optimizeSeeking && outputFormat === RECORDING_FORMAT.webm ? ["-cues_to_front", "1", "-f", getWebmMuxer(part)] : []),
           outputName,
         ];
     const output = disk && await mountEditOutput(ffmpeg, disk, outputName, crypto.randomUUID());
@@ -605,12 +613,12 @@ async function repairWebmGaps(part: LoadedPart, opening: boolean, middle: boolea
       const hasAudio = probe.streams?.some(stream => stream.codec_type === "audio") === true;
       const code = await ffmpeg.exec(["-i", inputName, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", buildGapRepairVideoTimestamps(gaps),
         ...(hasAudio ? ["-filter_complex", buildGapRepairAudioFilter(gaps), "-map", "[a]", "-c:a", "libvorbis"] : []),
-        "-cues_to_front", "1", "-f", "matroska", name]);
+        "-cues_to_front", "1", "-f", getWebmMuxer(part), name]);
       if (code !== 0 || await ffmpeg.exec(["-xerror", "-i", name, "-map", "0:v:0", "-frames:v", "1",
         "-abort_on", "empty_output", "-f", "null", "-"]) !== 0) return;
       const blob = await readEditOutput(ffmpeg, name, "video/webm", output);
       if (!blob.size) return;
-      return await savePreparedPart({ ...part, blob, mimeType: blob.type, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
+      return await savePreparedPart({ ...part, blob, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
         inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined,
         removedVideoGapSeconds: (part.removedVideoGapSeconds ?? 0) + getRemovedGapSeconds(gaps), seekMetadataVersion: SEEK_METADATA_VERSION }, Boolean(output));
     }, "녹화 파일을 확인하는 중입니다.");
@@ -1203,6 +1211,20 @@ async function renderTimelineThumbnails(part: LoadedPart | undefined): Promise<v
 }
 
 async function readSplitSourceDuration(part: LoadedPart, fallbackDuration = getRecordingDurationFallback()): Promise<number> {
+  if (backgroundResult) {
+    try {
+      return await withFfmpegInput(part, async (ffmpeg, inputName) => {
+        const output = "output-duration.txt";
+        await ffmpeg.ffprobe(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", "-o", output, inputName], 8_000);
+        // The bundled probe can write a valid report even when it returns -1.
+        const result = await ffmpeg.readFile(output).catch(() => undefined);
+        const duration = Number(result instanceof Uint8Array ? new TextDecoder().decode(result) : result);
+        return Number.isFinite(duration) && duration > 0 ? duration : fallbackDuration;
+      });
+    } finally {
+      await releaseFfmpeg();
+    }
+  }
   const video = elements.previewVideo;
   if (part === getSelectedSourcePart() && video.hasAttribute("src")) {
     if (!video.error && video.readyState < HTMLMediaElement.HAVE_METADATA) {
@@ -1676,7 +1698,7 @@ async function tryAutomaticSplit(settings: Settings | undefined): Promise<boolea
   const [part] = parts;
   const splitBySize = settings.autoSplitMode === "size";
   if (splitBySize && part.size <= megabytesToBytes(settings.autoSplitMaxMegabytes)) return false;
-  const duration = await readSplitSourceDuration(part, 0).catch(error => {
+  const duration = await readSplitSourceDuration(part, backgroundResult ? getRecordingDurationFallback() : 0).catch(error => {
     resultLifetime.signal.throwIfAborted();
     throw new ResultError("영상 길이를 확인하지 못해 자동 분할을 완료하지 못했습니다. 녹화 파일은 다운로드할 수 있습니다.", { cause: error });
   });
@@ -1701,15 +1723,18 @@ async function tryAutomaticSplit(settings: Settings | undefined): Promise<boolea
 }
 
 async function boot(): Promise<void> {
-  const settings = await loadSettings().catch(() => undefined);
-  showResult ||= settings?.autoFocusResult === true;
+  const settings = backgroundResult
+    ? await sendBackgroundResult<Settings>({ type: "BACKGROUND_RESULT", action: "settings", recordingId })
+    : await loadSettings().catch(() => undefined);
+  showResult ||= !backgroundResult && settings?.autoFocusResult === true;
   restoreSourceTabOnClose = showResult;
   if (settings?.enableAutoSplitRecording) autoSplitSettings = settings;
   if (!recordingId) {
     throw new ResultError("녹화 ID가 없습니다.");
   }
 
-  for (let attempt = 0; attempt < RESULT_LOAD_MAX_ATTEMPTS; attempt += 1) {
+  const loadAttempts = backgroundResult ? 1 : RESULT_LOAD_MAX_ATTEMPTS;
+  for (let attempt = 0; attempt < loadAttempts; attempt += 1) {
     recording = await getRecording(recordingId) ?? null;
     parts = await Promise.all((await getPartsByRecordingId(recordingId)).map(hydratePart));
     recordingDurationSeconds = getRecordingDurationFallback();
@@ -1717,7 +1742,7 @@ async function boot(): Promise<void> {
       break;
     }
     elements.resultLoadingMessage.textContent = "녹화 파일을 저장하는 중입니다.";
-    await delay(RESULT_LOAD_RETRY_MS);
+    if (attempt + 1 < loadAttempts) await delay(RESULT_LOAD_RETRY_MS);
   }
 
   recording = recording ?? buildRecordingFromParts(recordingId, parts);
@@ -1769,13 +1794,18 @@ async function boot(): Promise<void> {
           part.filename = getRecordingFilename(part.filename, parts.length === 1 ? recordingDurationSeconds : 0);
           continue;
         }
-        const duration = await readSplitSourceDuration(part, 0).catch(() => 0);
+        const fallbackDuration = backgroundResult && parts.length === 1 ? recordingDurationSeconds : 0;
+        const duration = await readSplitSourceDuration(part, fallbackDuration).catch(() => fallbackDuration);
         if (duration > 0) part.filename = getRecordingFilename(part.filename, duration);
       }
       resultLifetime.signal.throwIfAborted();
       fullDownloadNameLocked = true;
       elements.resultLoadingMessage.textContent = "녹화 파일을 다운로드하는 중입니다.";
       await downloadSourcesAndConfirm(parts.map(getRecordingDownload));
+    }
+    if (backgroundResult) {
+      await sendBackgroundResult({ type: "BACKGROUND_RESULT", action: "finish", recordingId });
+      return;
     }
     await markAutoDownloadHandled();
     allowRecordingDeletion = true;
@@ -1796,6 +1826,7 @@ async function boot(): Promise<void> {
   if (automaticSplit) setWorkStatus(`자동 분할 완료 · ${splitSegments.length}개`);
   else if (preparationStatus) setWorkStatus(preparationStatus);
   else if (autoDownloadRecording) setWorkStatus("자동 다운로드가 완료되었습니다.");
+  else if (params.get("downloadFailed") === "1") setWorkStatus("자동 다운로드를 완료하지 못했습니다. 결과창에서 다시 시도해 주세요.");
   await finishQueuedDownload();
   setSplitBusy(false);
 }
@@ -2268,6 +2299,10 @@ window.addEventListener("pageshow", () => {
 setSplitBusy(true);
 void boot().catch(async (error: unknown) => {
   if (resultLifetime.signal.aborted) return;
+  if (backgroundResult) {
+    await sendBackgroundResult({ type: "BACKGROUND_RESULT", action: "finish", recordingId, failed: true }).catch(() => {});
+    return;
+  }
   hideSplitProgress();
   const fragments = parts.filter(part => part.originalStreamStart !== undefined);
   if (fragments.length) {

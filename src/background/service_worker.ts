@@ -539,6 +539,21 @@ async function openCompletedRecordingResult(): Promise<boolean> {
     // State persistence can fail after creation. Find the actual result across retries
     // and worker restarts, and ignore tabs that have navigated away from this recording.
     let resultTabId = await findRecordingResultTab(recordingState.recordingId);
+    if (resultTabId === undefined && autoDownload && !keepResultOpen && recordingState.resultTabId === undefined
+      && await getLaunchedResultTabId(recordingState.recordingId) === undefined) {
+      const backgroundUrl = `${url}&background=1`;
+      const [existing] = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT] });
+      if (existing?.documentUrl !== backgroundUrl) {
+        if (existing) await chrome.offscreen.closeDocument();
+        await chrome.offscreen.createDocument({
+          url: backgroundUrl,
+          reasons: [chrome.offscreen.Reason.BLOBS, chrome.offscreen.Reason.WORKERS],
+          justification: "Prepare and download the saved clip without opening a browser tab.",
+        });
+      }
+      await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
+      return true;
+    }
     const knownTabId = await getLaunchedResultTabId(recordingState.recordingId) ?? recordingState.resultTabId;
     if (resultTabId === undefined && knownTabId !== undefined) {
       const tab = (await chrome.tabs.query({})).find(tab => tab.id === knownTabId);
@@ -944,6 +959,42 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 
     if (message.type === "AUTO_DOWNLOAD_HANDLED") {
       sendResponse(await finishResultDelivery(message.recordingId));
+      return;
+    }
+
+    if (message.type === "BACKGROUND_RESULT") {
+      const url = new URL(sender.url ?? "about:blank");
+      const page = new URL(chrome.runtime.getURL("result/result.html"));
+      const state = await loadRecordingState();
+      if (sender.tab || url.origin !== page.origin || url.pathname !== page.pathname || url.searchParams.get("background") !== "1"
+        || url.searchParams.get("id") !== message.recordingId || state.status !== RECORDING_STATUS.completed || state.recordingId !== message.recordingId) {
+        sendResponse(fail("백그라운드 저장 요청을 확인하지 못했습니다."));
+        return;
+      }
+      if (message.action === "settings") {
+        sendResponse(ok((await loadAppState()).settings));
+      } else if (message.action === "download") {
+        if (!message.url.startsWith(`blob:${page.origin}/`)) {
+          sendResponse(fail("다운로드 주소가 올바르지 않습니다."));
+          return;
+        }
+        sendResponse(ok(await chrome.downloads.download({ url: message.url, filename: message.filename, conflictAction: "uniquify", saveAs: false })));
+      } else if (message.action === "downloadStatus") {
+        const [item] = await chrome.downloads.search({ id: message.downloadId });
+        sendResponse(ok(item?.state ?? "interrupted"));
+      } else {
+        const { settings } = await loadAppState();
+        if (settings.autoFocusResult || message.failed) {
+          url.searchParams.delete("background");
+          url.searchParams.delete("autoDownload");
+          url.searchParams.delete("autoSplit");
+          if (message.failed) url.searchParams.set("downloadFailed", "1");
+          await chrome.tabs.create({ url: url.href, active: true });
+        }
+        const response = await finishResultDelivery(message.recordingId);
+        sendResponse(response);
+        await chrome.offscreen.closeDocument();
+      }
       return;
     }
 

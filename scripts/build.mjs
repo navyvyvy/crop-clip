@@ -23,10 +23,10 @@ await mkdir(distDir, { recursive: true });
 const tscBin = path.join(root, "node_modules", "typescript", "bin", "tsc");
 
 execFileSync(process.execPath, [tscBin, "-p", "tsconfig.json", "--outDir", distDir], { stdio: "inherit" });
-const softwareRecordingSource = softwareRecordingTest ? (await build({
+const softwareRecordingSource = (await build({
   entryPoints: [path.join(srcDir, "content", "software_recording_worker.ts")],
   bundle: true, format: "iife", platform: "browser", target: "chrome116", minify: true, write: false,
-})).outputFiles[0].text : "";
+})).outputFiles[0].text;
 await build({
   entryPoints: ["region_selector", "playback_codec"].map(name => path.join(srcDir, "content", `${name}.ts`)),
   outdir: path.join(distDir, "content"),

@@ -479,6 +479,7 @@ export function createRecordingController({
     }
     if (command.playback && command.playback.src !== src) return;
     const startTime = video.currentTime;
+    const playbackResolution = { width: video.videoWidth, height: video.videoHeight };
     const startedAt = Date.now();
     if (!Number.isFinite(startTime) || startTime < 0) return;
     const abortOnSeek = () => probe.abort();
@@ -493,7 +494,7 @@ export function createRecordingController({
       offset = response.data.offset;
       start = startTime - offset;
       if (start < 0) return;
-      source = await openMatchingOriginalStream(response.data.playlists, start, probe.signal, !bufferedOnly, command.settings.originalStreamUnlimited);
+      source = await openMatchingOriginalStream(response.data.playlists, start, probe.signal, !bufferedOnly, command.settings.originalStreamUnlimited, playbackResolution);
     } catch {
       return;
     } finally {

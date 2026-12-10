@@ -3,6 +3,7 @@ import type { Settings } from "../shared/types.js";
 declare const CROPCLIP_SOFTWARE_RECORDING_SOURCE: string;
 
 export const softwareRecordingEnabled = typeof CROPCLIP_SOFTWARE_RECORDING_SOURCE !== "undefined" && Boolean(CROPCLIP_SOFTWARE_RECORDING_SOURCE);
+const MIN_SOFTWARE_RECORDING_BITRATE = 10_000_000;
 
 type ProcessorConstructor = new <T extends VideoFrame | AudioData>(options: { track: MediaStreamTrack; maxBufferSize?: number }) => { readable: ReadableStream<T> };
 
@@ -23,7 +24,7 @@ type WorkerReply = { type: "ready" } | { type: "started"; mimeType: string } | {
 
 export function canUseSoftwareRecording(video: HTMLVideoElement | null, settings: Settings): boolean {
   return softwareRecordingEnabled && "MediaStreamTrackProcessor" in globalThis && settings.recordingCodec !== "hevc" && !settings.enable60fps
-    && video?.videoWidth === 1920 && video.videoHeight === 1080;
+    && settings.videoBitsPerSecond >= MIN_SOFTWARE_RECORDING_BITRATE && video?.videoWidth === 1920 && video.videoHeight === 1080;
 }
 
 export async function prepareSoftwareRecorder(stream: MediaStream, width: number, height: number, format: "webm" | "mp4", bitrate: number, cancel: AbortSignal): Promise<SoftwareRecorder | null> {
@@ -43,13 +44,13 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
   }
 
   let recorder: SoftwareRecorder | undefined;
+  let abortPreparation: (() => void) | undefined;
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(2_000)]);
   try {
     await new Promise<void>((resolve, reject) => {
-      const prepareAborted = () => reject(signal.reason);
-      signal.addEventListener("abort", prepareAborted, { once: true });
+      abortPreparation = () => reject(signal.reason);
+      signal.addEventListener("abort", abortPreparation, { once: true });
       worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
-        if (data.type === "error" || data.type === "ready") signal.removeEventListener("abort", prepareAborted);
         if (data.type === "ready") resolve();
         else if (data.type === "error") reject(new Error(data.error));
       };
@@ -88,6 +89,11 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
   } catch {
     return null;
   } finally {
-    if (!recorder) worker.terminate();
+    if (abortPreparation) signal.removeEventListener("abort", abortPreparation);
+    if (!recorder) {
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.terminate();
+    }
   }
 }

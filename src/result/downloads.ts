@@ -1,11 +1,28 @@
 import { createObjectUrlSource } from "./media.js";
+import type { BackgroundResultMessage, MessageResponse } from "../shared/messages.js";
 
 const DOWNLOAD_URL_REVOKE_DELAY_MS = 1_000;
 
 const SEQUENTIAL_DOWNLOAD_DELAY_MS = 350;
+const params = new URLSearchParams(globalThis.location?.search);
+const backgroundRecordingId = params.get("background") === "1" ? params.get("id") : null;
+
+export async function sendBackgroundResult<T>(message: BackgroundResultMessage): Promise<T | undefined> {
+  const response = await chrome.runtime.sendMessage<BackgroundResultMessage, MessageResponse<T>>(message);
+  if (!response?.ok) throw new Error(response?.error ?? "백그라운드 저장 응답을 받지 못했습니다.");
+  return response.data;
+}
+
+function createDownloadUrl(source: Blob | string, filename: string) {
+  // Legacy H.264 clips use Matroska internally. Keep their chosen filename on download.
+  if (source instanceof Blob && filename.toLowerCase().endsWith(".webm")) {
+    source = source.slice(0, source.size, "application/octet-stream");
+  }
+  return createObjectUrlSource(source);
+}
 
 export function downloadSource(source: Blob | string, filename: string): void {
-  const { url, revoke } = createObjectUrlSource(source);
+  const { url, revoke } = createDownloadUrl(source, filename);
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename;
@@ -59,8 +76,22 @@ function waitForDownloadCompletion(downloadId: number): Promise<void> {
 }
 
 async function beginConfirmedDownload(source: Blob | string, filename: string): Promise<{ completion: Promise<void> }> {
-  const { url, revoke } = createObjectUrlSource(source);
+  const { url, revoke } = createDownloadUrl(source, filename);
   try {
+    if (backgroundRecordingId) {
+      const recordingId = backgroundRecordingId;
+      const downloadId = await sendBackgroundResult<number>({ type: "BACKGROUND_RESULT", action: "download", recordingId, url, filename });
+      if (downloadId === undefined) throw new Error("시작한 다운로드를 찾지 못했습니다.");
+      const completion = (async () => {
+        for (;;) {
+          const status = await sendBackgroundResult<string>({ type: "BACKGROUND_RESULT", action: "downloadStatus", recordingId, downloadId });
+          if (status === "complete") return;
+          if (status !== "in_progress") throw new Error("다운로드가 중단되었습니다.");
+          await new Promise(resolve => window.setTimeout(resolve, SEQUENTIAL_DOWNLOAD_DELAY_MS));
+        }
+      })().finally(() => { if (revoke) URL.revokeObjectURL(url); });
+      return { completion };
+    }
     const downloadId = await chrome.downloads.download({ url, filename, conflictAction: "uniquify", saveAs: false });
     const completion = waitForDownloadCompletion(downloadId).finally(() => {
       if (revoke) {

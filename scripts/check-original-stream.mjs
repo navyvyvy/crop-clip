@@ -19,7 +19,7 @@ function fragment(timestamp) {
   return box("moof", box("traf", box("tfhd", u32(0, 1)), box("tfdt", u32(0, timestamp))));
 }
 
-const track = (id, kind, codec) => box("trak", box("tkhd", u32(0, 0, 0, id)),
+const track = (id, kind, codec, width = 1920, height = 1080) => box("trak", box("tkhd", u32(0, 0, 0, id), Buffer.alloc(60), u32(width * 65536, height * 65536)),
   box("mdia", box("mdhd", u32(0, 0, 0, 1_000)), box("hdlr", u32(0, 0), Buffer.from(kind)),
     box("minf", box("stbl", box("stsd", u32(0, 1), box(codec))))));
 const init = box("moov", track(1, "vide", "avc1"), track(2, "soun", "mp4a"));
@@ -139,6 +139,23 @@ try {
   const latestChunks = [];
   await latest.record(async blob => latestChunks.push(Buffer.from(await blob.arrayBuffer())), () => 123.5, () => 123.5);
   assert.deepEqual(latestChunks, [Buffer.concat([init, last])], "a stale rewind playlist must not wait for live fragments before trying the current one");
+
+  const readFullResolutionFixture = globalThis.fetch;
+  const low = box("moov", track(1, "vide", "avc1", 640, 360), track(2, "soun", "mp4a"));
+  globalThis.fetch = async (value, options) => {
+    const name = new URL(value).pathname.split("/").at(-1);
+    if (name === "low.m3u8") return new Response(manifest.replace("init.mp4", "low-init.mp4"));
+    if (name === "low-init.mp4") return new Response(low);
+    return readFullResolutionFixture(value, options);
+  };
+  const lowUrl = new URL("low.m3u8", url);
+  const hd = { width: 1920, height: 1080 };
+  await assert.rejects(() => openMatchingOriginalStream([lowUrl.href], 123, new AbortController().signal, false, false, hd), /재생 화질/);
+  const high = await openMatchingOriginalStream([lowUrl.href, url.href], 123, new AbortController().signal, false, false, hd);
+  const highChunks = [];
+  await high.record(async blob => highChunks.push(Buffer.from(await blob.arrayBuffer())), () => 123.5, () => 123.5);
+  assert.deepEqual(highChunks, [Buffer.concat([init, last])], "skip the stale 360p candidate when recording 1080p playback");
+  globalThis.fetch = readFullResolutionFixture;
 
   const cancelledLookup = new AbortController();
   const pendingRequests = [];

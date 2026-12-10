@@ -67,3 +67,76 @@ test('full recording cancellation releases encoders without a stop callback', as
   }
   expect(context.pages().filter(target => target.url().includes('/result/result.html'))).toHaveLength(0);
 });
+
+test('high bitrate recording releases its worker after preparation cancellation, repeated cancellation and saving', async ({ extension }) => {
+  test.setTimeout(90_000);
+  const { page, worker, context } = extension;
+  const base = `chrome-extension://${new URL(worker.url()).host}`;
+  const popup = await context.newPage();
+  await popup.goto(`${base}/popup/popup.html`);
+  await expect(popup.locator('#custom-video-bitrate-input')).toHaveValue('8');
+  await popup.close();
+  await page.bringToFront();
+  await prepareVideo(page, 1920, 1080);
+  await worker.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, videoBitsPerSecond: 16_000_000 } });
+    const [tab] = await chrome.tabs.query({ url: 'https://chzzk.naver.com/extension-test' });
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+      const BrowserWorker = Worker;
+      const live = new Set();
+      let created = 0;
+      let chunks = 0;
+      const report = () => {
+        document.documentElement.dataset.encoderWorkers = `${created}/${live.size}/${chunks}`;
+      };
+      window.Worker = class extends BrowserWorker {
+        postMessage(message, ...args) {
+          if (message.type === 'prepare') {
+            created++;
+            live.add(this);
+            this.addEventListener('message', ({ data }) => {
+              if (data.type === 'chunk') { chunks++; report(); }
+            });
+            report();
+            if (created === 1) return; // Keep the first worker waiting for preparation until cancellation.
+          }
+          return super.postMessage(message, ...args);
+        }
+        terminate() {
+          if (live.delete(this)) report();
+          super.terminate();
+        }
+      };
+    } });
+  });
+  const html = page.locator('html');
+  const button = page.locator('#crop-clip-chzzk-record-button');
+  await page.keyboard.press('e');
+  await expect(html).toHaveAttribute('data-encoder-workers', '1/1/0');
+  await page.keyboard.press('c');
+  await expect(html).toHaveAttribute('data-encoder-workers', '1/0/0');
+  await expect(button).toHaveAttribute('aria-busy', 'false');
+  for (let cycle = 2; cycle <= 5; cycle++) {
+    await page.keyboard.press('e');
+    await expect(button).toHaveAttribute('data-recording', '');
+    await expect(button).toHaveAttribute('aria-busy', 'false');
+    const chunkCount = async () => Number((await html.getAttribute('data-encoder-workers'))?.split('/')[2]);
+    const before = await chunkCount();
+    await expect.poll(chunkCount).toBeGreaterThan(before);
+    await page.keyboard.press('c');
+    await expect(html).toHaveAttribute('data-encoder-workers', new RegExp(`^${cycle}/0/`));
+    await expect(button).toHaveAttribute('aria-busy', 'false');
+  }
+  expect(context.pages().filter(target => target.url().includes('/result/result.html'))).toHaveLength(0);
+  await page.keyboard.press('e');
+  await expect(button).toHaveAttribute('data-recording', '');
+  await expect(button).toHaveAttribute('aria-busy', 'false');
+  await page.waitForTimeout(1_500);
+  const opened = context.waitForEvent('page');
+  await page.keyboard.press('e');
+  const result = await opened;
+  await expect(html).toHaveAttribute('data-encoder-workers', /^6\/0\//);
+  await expect(result.locator('#result-loading')).toBeHidden();
+  await expect.poll(() => result.locator('#preview-video').evaluate(video => video.videoWidth)).toBe(1920);
+});

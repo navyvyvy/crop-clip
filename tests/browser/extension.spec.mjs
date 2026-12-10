@@ -1,6 +1,6 @@
 import { test, expect, prepareVideo, interceptDownloads, decodeDownloads, expectResultResourcesReleased } from './fixtures.mjs';
 import { chromium } from '@playwright/test';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 for (const format of ['webm', 'mp4']) {
@@ -1125,27 +1125,18 @@ test('failed automatic download keeps the recorded video available in the result
     });
   }, bytes);
   await seed.close();
-  await context.addInitScript(() => {
-    if (location.protocol === 'chrome-extension:' && location.pathname === '/result/result.html') {
-      const WorkerConstructor = window.Worker;
-      window.Worker = class extends WorkerConstructor {
-        constructor(...args) {
-          super(...args);
-          window.testConversionWorkers = (window.testConversionWorkers ?? 0) + 1;
-        }
-      };
-      chrome.downloads.download = async () => { throw new Error('https://debug.example.test/stream.m3u8?signature=fixture'); };
-    }
-  });
   const opened = context.waitForEvent('page');
-  await worker.evaluate(() => chrome.alarms.create('open-recording-result', { when: Date.now() }));
+  await worker.evaluate(() => {
+    chrome.downloads.download = async () => { throw new Error('https://debug.example.test/stream.m3u8?signature=fixture'); };
+    return chrome.alarms.create('open-recording-result', { when: Date.now() });
+  });
   const result = await opened;
   await expect(result.locator('#split-status')).toHaveText('자동 다운로드를 완료하지 못했습니다. 결과창에서 다시 시도해 주세요.');
   await expect(result.locator('#preview-recovery')).toBeHidden();
   await expect.poll(() => result.locator('#preview-video').evaluate(video => video.videoWidth)).toBeGreaterThan(0);
   await expect(result.locator('#download-current-button')).toBeEnabled();
   await expect.poll(() => result.evaluate(async () => (await chrome.tabs.getCurrent())?.active)).toBe(true);
-  expect(await result.evaluate(() => window.testConversionWorkers ?? 0)).toBe(0);
+  await expect.poll(() => result.workers().length).toBe(0);
 });
 
 test('automatic download respects the result tab preference and does not repeat on reload', async ({ extension }, testInfo) => {
@@ -1178,7 +1169,26 @@ test('automatic download respects the result tab preference and does not repeat 
     await worker.evaluate(async ({ autoFocusResult, enableDuringDownload }) => {
       const { settings } = await chrome.storage.local.get('settings');
       await chrome.storage.local.set({ settings: { ...settings, enableAutoDownloadRecording: true, autoFocusResult } });
-      if (autoFocusResult || enableDuringDownload) {
+      if (!autoFocusResult && !enableDuringDownload) {
+        globalThis.testAutomaticTabs = 0;
+        chrome.tabs.onCreated.addListener(() => { globalThis.testAutomaticTabs += 1; });
+        const save = chrome.downloads.download.bind(chrome.downloads);
+        chrome.downloads.download = async options => {
+          chrome.downloads.download = save;
+          globalThis.backgroundDownloadFilename = options.filename;
+          return save(options);
+        };
+      }
+      if (enableDuringDownload) {
+        const save = chrome.downloads.download.bind(chrome.downloads);
+        chrome.downloads.download = async options => {
+          chrome.downloads.download = save;
+          const { settings } = await chrome.storage.local.get('settings');
+          await chrome.storage.local.set({ settings: { ...settings, autoFocusResult: true } });
+          return save(options);
+        };
+      }
+      if (autoFocusResult) {
         const create = chrome.tabs.create.bind(chrome.tabs);
         chrome.tabs.create = options => {
           if (!options.url?.includes('/result/result.html')) return create(options);
@@ -1194,29 +1204,32 @@ test('automatic download respects the result tab preference and does not repeat 
     await page.keyboard.press('e');
     await expect.poll(async () => (await readState())?.startedAt ?? 0).toBeGreaterThan(0);
     await page.waitForTimeout(3_100);
-    const opened = context.waitForEvent('page');
+    const opened = keepOpen ? context.waitForEvent('page', async tab => {
+      await tab.waitForURL(/\/result\/result\.html/);
+      return !new URL(tab.url()).searchParams.has('background');
+    }) : undefined;
     await page.keyboard.press('e');
     const result = await opened;
-    if (keepOpen) {
+    if (scenario.autoFocusResult) {
       expect(new URL(result.url()).searchParams.has('keepOpen')).toBe(false);
       await expect.poll(() => result.evaluate(() => Boolean(window.releaseAutomaticDownload))).toBe(true);
       if (scenario.autoFocusResult) await expect(result.locator('#preview-video')).toBeVisible();
       await expect(result.locator('#result-loading-message')).toHaveText('녹화 파일을 다운로드하는 중입니다.');
       await expect(result.locator('#split-button')).toBeDisabled();
       expect(await downloads()).toHaveLength(index);
-      if (scenario.enableDuringDownload) {
-        await worker.evaluate(async () => {
-          const { settings } = await chrome.storage.local.get('settings');
-          await chrome.storage.local.set({ settings: { ...settings, autoFocusResult: true } });
-        });
-      }
       await result.evaluate(() => window.releaseAutomaticDownload());
     }
     await expect.poll(async () => (await readState()).status, { timeout: 35_000 }).toBe('idle');
     const expectedCount = index + 1;
     expect(await downloads()).toHaveLength(expectedCount);
     if (!keepOpen) {
-      await expect.poll(() => result.isClosed()).toBe(true);
+      expect(await worker.evaluate(() => globalThis.testAutomaticTabs)).toBe(0);
+      expect(await worker.evaluate(() => globalThis.backgroundDownloadFilename)).toMatch(/\.webm$/);
+      expect(await worker.evaluate(async () => (await chrome.tabs.query({ active: true }))[0]?.url)).toBe(page.url());
+      await expect.poll(() => worker.evaluate(async () => (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length)).toBe(0);
+      const files = await downloads();
+      const bytes = await readFile(files[0].filename);
+      expect(bytes.subarray(0, 4).toString('hex')).toBe('1a45dfa3');
       continue;
     }
 

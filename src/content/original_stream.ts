@@ -131,7 +131,8 @@ class OriginalStreamNotReadyError extends OriginalStreamError {
   }
 }
 
-interface Track { id: number; timescale: number }
+interface Track { id: number; timescale: number; width: number; height: number }
+type PlaybackResolution = Pick<Track, "width" | "height">;
 interface Segment { duration: number; url: string; programDateTime?: number }
 
 function readVideoTrack(init: ArrayBuffer): Track {
@@ -146,7 +147,9 @@ function readVideoTrack(init: ArrayBuffer): Track {
     if (!tkhd || !mdhd) continue;
     const id = data.getUint32(tkhd.start + (data.getUint8(tkhd.start) === 1 ? 20 : 12));
     const timescale = data.getUint32(mdhd.start + (data.getUint8(mdhd.start) === 1 ? 20 : 12));
-    if (id && timescale) videoTrack = { id, timescale };
+    const width = tkhd.end - tkhd.start >= 84 ? data.getUint32(tkhd.end - 8) / 65536 : 0;
+    const height = tkhd.end - tkhd.start >= 84 ? data.getUint32(tkhd.end - 4) / 65536 : 0;
+    if (id && timescale) videoTrack = { id, timescale, width, height };
   }
   if (videoTrack && hasAac) return videoTrack;
   throw new OriginalStreamError("H.264 또는 H.265 영상과 AAC 음성이 있는 방송만 원본 저장을 지원합니다.");
@@ -275,9 +278,9 @@ async function fetchFragment(url: string, signal: AbortSignal): Promise<Blob> {
   return readOriginalBody(await fetchOriginal(url, signal));
 }
 
-export async function openMatchingOriginalStream(playlists: string[], startSeconds: number, signal: AbortSignal, waitForLiveFragment: boolean, unlimited = false) {
+export async function openMatchingOriginalStream(playlists: string[], startSeconds: number, signal: AbortSignal, waitForLiveFragment: boolean, unlimited = false, playbackResolution?: PlaybackResolution) {
   const urls = [...new Set(playlists.map(playlist => getOriginalPlaylist(playlist).href))];
-  if (urls.length === 1) return openOriginalStream(new URL(urls[0]), startSeconds, signal, { waitForLiveFragment, unlimited });
+  if (urls.length === 1) return openOriginalStream(new URL(urls[0]), startSeconds, signal, { waitForLiveFragment, unlimited, playbackResolution });
   let waitFor: { url: URL; availableThrough: number } | undefined;
   let lastError: unknown = new OriginalStreamError("이 재생 방식의 원본 목록을 찾지 못했습니다.");
   for (const value of urls) {
@@ -286,7 +289,7 @@ export async function openMatchingOriginalStream(playlists: string[], startSecon
     const attempt = new AbortController();
     const deadline = setTimeout(() => attempt.abort(), 1_000);
     try {
-      return await openOriginalStream(url, startSeconds, AbortSignal.any([signal, attempt.signal]), { waitForLiveFragment: false, unlimited });
+      return await openOriginalStream(url, startSeconds, AbortSignal.any([signal, attempt.signal]), { waitForLiveFragment: false, unlimited, playbackResolution });
     } catch (error) {
       attempt.abort();
       signal.throwIfAborted();
@@ -298,17 +301,26 @@ export async function openMatchingOriginalStream(playlists: string[], startSecon
       clearTimeout(deadline);
     }
   }
-  if (waitForLiveFragment && waitFor) return openOriginalStream(waitFor.url, startSeconds, signal, { unlimited });
+  if (waitForLiveFragment && waitFor) return openOriginalStream(waitFor.url, startSeconds, signal, { unlimited, playbackResolution });
   throw lastError;
 }
 
-export async function openOriginalStream(url: URL, startSeconds: number, signal: AbortSignal, { waitForLiveFragment = true, unlimited = false } = {}) {
+export async function openOriginalStream(url: URL, startSeconds: number, signal: AbortSignal, { waitForLiveFragment = true, unlimited = false, playbackResolution }: {
+  waitForLiveFragment?: boolean; unlimited?: boolean; playbackResolution?: PlaybackResolution;
+} = {}) {
   const loadPlaylist = async (requestSignal = signal) =>
     parsePlaylist(await (await readOriginalBody(await fetchOriginal(url, requestSignal))).text(), url);
   let playlist = await loadPlaylist();
   const initUrl = playlist.init;
   const initPromise = fetchFragment(initUrl, signal);
-  const trackPromise = initPromise.then(async init => readVideoTrack(await init.arrayBuffer()));
+  const trackPromise = initPromise.then(async init => {
+    const track = readVideoTrack(await init.arrayBuffer());
+    if (playbackResolution && track.width > 0 && track.height > 0
+      && (track.width < playbackResolution.width || track.height < playbackResolution.height)) {
+      throw new OriginalStreamError("현재 재생 화질보다 낮은 원본 방송입니다.");
+    }
+    return track;
+  });
   const readTail = async (tailUrl: string) => {
     const [track, probe] = await Promise.all([
       trackPromise,

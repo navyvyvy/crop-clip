@@ -28,7 +28,7 @@ Edge에서 저장 실패와 결과창 종료를 재현하는 검사는 `npx play
 
 `CROPCLIP_STARTUP_FORMAT`에 `webm` 또는 `mp4`를 지정한다. `CROPCLIP_STARTUP_ORIGINAL=on`은 원본 주소를 찾는 동안 화면 녹화로 전환하는 경로를, `off`는 일반 녹화를 검사한다. 보고서에는 화면에 표시된 최대 프레임 간격과 그 구간의 영상 타임스탬프 간격이 함께 기록된다. 첫 시작의 화면 프레임 간격이 100ms 이상이면 이 진단은 실패한다.
 
-1080p·30fps H.264 전체 녹화의 워커 인코딩 시험은 `CROPCLIP_SOFTWARE_CAPTURE=1`로 빌드한다. 시험 확장은 `dist-software`에 생성된다. 진단 실행 시 `CROPCLIP_TEST_EXTENSION_DIR=dist-software`와 동일한 `CROPCLIP_SOFTWARE_CAPTURE` 값을 지정하면 실제로 워커 경로를 실행했는지도 확인한다. 지원하지 않는 입력과 준비 중 오류에는 기본 녹화기를 사용한다.
+1080p·30fps H.264 전체 화면 녹화는 10Mbps 이상을 설정하면 워커 인코딩을 우선 사용한다. 지원하지 않는 환경과 준비 중 오류에는 브라우저 기본 녹화기를 사용한다. `CROPCLIP_SOFTWARE_CAPTURE=1`로 `dist-software`에 별도 빌드를 만들 수 있다. 검사 시 `CROPCLIP_TEST_EXTENSION_DIR=dist-software`와 같은 `CROPCLIP_SOFTWARE_CAPTURE` 값을 지정해 워커 경로를 확인한다.
 
 일반 녹화 반복 측정은 기존 프로파일을 사용한다.
 

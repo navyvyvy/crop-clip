@@ -59,7 +59,7 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
     recording.addAudioTrack(audioSource);
   }
   const config: VideoEncoderConfig = { codec: "avc1.420028", width, height, bitrate, framerate: 30,
-    hardwareAcceleration: "prefer-software", latencyMode: "realtime", avc: { format: "avc" } };
+    hardwareAcceleration: "prefer-software", bitrateMode: "constant", latencyMode: "quality", avc: { format: "avc" } };
   if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("이 환경에서는 소프트웨어 H.264 녹화를 지원하지 않습니다.");
   videoEncoder = new VideoEncoder({ output(chunk, metadata) {
     descriptor = metadata?.decoderConfig ?? descriptor;

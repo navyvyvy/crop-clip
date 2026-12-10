@@ -114,7 +114,7 @@ test('automatic splitting shares the result settings and downloads only the requ
     const { enabled, threshold, mode, download, format = 'mp4', maxMegabytes, autoFocus = true } = scenario;
     let { count } = scenario;
     const previousFiles = await downloaded();
-    const opened = context.waitForEvent('page');
+    const opened = autoFocus ? context.waitForEvent('page') : undefined;
     await worker.evaluate(async options => {
       await chrome.storage.local.set({
         settings: {
@@ -127,6 +127,12 @@ test('automatic splitting shares the result settings and downloads only the requ
       });
       await chrome.alarms.create('open-recording-result', { when: Date.now() });
     }, { enabled, threshold, mode, download, id, format, maxMegabytes, autoFocus });
+    if (download && !autoFocus) {
+      await expect.poll(async () => (await downloaded()).length, { timeout: 60_000 }).toBe(previousFiles.length + count);
+      await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.status)).toBe('idle');
+      expect(await worker.evaluate(async () => (await chrome.tabs.query({})).some(tab => tab.url?.includes('/result/result.html')))).toBe(false);
+      continue;
+    }
     const result = await opened;
     if (download && count !== 0) {
       await expect(result.locator('#result-loading-message')).toHaveText('녹화 파일을 자동으로 나누는 중입니다.');
@@ -134,11 +140,6 @@ test('automatic splitting shares the result settings and downloads only the requ
       expect(await result.evaluate(async () => (await chrome.tabs.getCurrent())?.active)).toBe(autoFocus);
       if (autoFocus) await expect.poll(() => result.locator('#preview-video').evaluate(video => video.readyState)).toBeGreaterThanOrEqual(2);
       await result.evaluate(() => window.resumeAutomaticSplit());
-    }
-    if (download && !autoFocus) {
-      await expect.poll(() => result.isClosed()).toBe(true);
-      expect(await downloaded()).toHaveLength(previousFiles.length + count);
-      continue;
     }
     await expect(result.locator('#result-loading')).toBeHidden({ timeout: 60_000 });
     await expect(result.locator('#split-button')).toBeEnabled();

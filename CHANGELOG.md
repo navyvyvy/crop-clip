@@ -1,6 +1,15 @@
 # 이전 변경 내역
 
 <details>
+<summary><strong>v0.4.3</strong></summary>
+
+- 치지직 타임머신에서 되감은 구간과 라이브 복귀 후 원본 저장 개선
+- WebM 초반 끊김을 보정할 때 녹화 시작점과 화질 유지
+- 팝업에서 패치노트 바로가기 추가
+
+</details>
+
+<details>
 <summary><strong>v0.4.2</strong></summary>
 
 - 화면 녹화 색상 개선 및 WebM 중간 끊김 보정 시 영상 재압축 제거

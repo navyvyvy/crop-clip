@@ -41,6 +41,12 @@ export type ContentCommand =
   | { type: "CANCEL_DIRECT_RECORDING"; recordingId?: string };
 export type DeletionScheduleRequest = { type: "SCHEDULE_RECORDING_DELETION"; recordingId: string };
 export type AutoDownloadHandledMessage = { type: "AUTO_DOWNLOAD_HANDLED"; recordingId: string };
+export type BackgroundResultMessage = { type: "BACKGROUND_RESULT"; recordingId: string } & (
+  | { action: "settings" }
+  | { action: "download"; url: string; filename: string }
+  | { action: "downloadStatus"; downloadId: number }
+  | { action: "finish"; failed?: true }
+);
 export type StreamOffsetRequest = { type: "READ_STREAM_OFFSET"; src: string; bufferedOnly?: true };
 export type RecordingStartedMessage = { type: "RECORDING_STARTED"; recordingId: string; startedAt: number };
 
@@ -74,6 +80,7 @@ export type RuntimeMessage =
   | FinalizeRecordingMessage
   | StreamOffsetRequest
   | DeletionScheduleRequest
+  | BackgroundResultMessage
   | AutoDownloadHandledMessage;
 
 type OkResponse<T = undefined> = { ok: true; data?: T };
