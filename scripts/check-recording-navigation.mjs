@@ -86,13 +86,13 @@ for (const [autoFocusResult, enableAutoSplitRecording] of [[true, true], [true, 
       let launchedResultTab;
       const delay = async () => {}, scheduleRecordingDeletion = async () => {}, ok = () => ({ ok: true });
       ${ts.transpile(file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'findRecordingResultTab').getText(file), { target: ts.ScriptTarget.ES2022 })}
-      ${ts.transpile(file.statements.filter(node => ts.isFunctionDeclaration(node) && ['getResultTabSessionKey', 'getLaunchedResultTabId'].includes(node.name?.text)).map(node => node.getText(file)).join('\n'), { target: ts.ScriptTarget.ES2022 })}
+      ${ts.transpile(file.statements.filter(node => ts.isFunctionDeclaration(node) && ['getResultTabSessionKey', 'getLaunchedResultTabId', 'deliverBackgroundResult', 'checkBackgroundResult'].includes(node.name?.text)).map(node => node.getText(file)).join('\n'), { target: ts.ScriptTarget.ES2022 })}
       ${ts.transpile(file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'finishResultDelivery').getText(file), { target: ts.ScriptTarget.ES2022 })}
       ${ts.transpile(openSource.getText(file), { target: ts.ScriptTarget.ES2022 })}
       return openCompletedRecordingResult;
     `)({ runtime: { getURL: path => path, ContextType: { TAB: 'TAB', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT' }, getContexts: async () => [] }, alarms: { clear: async () => {}, create: async () => {} },
       offscreen: { createDocument: async options => offscreen.push(options), Reason: { BLOBS: 'BLOBS', WORKERS: 'WORKERS' } },
-      storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+      storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} }, session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
       tabs: { create: async options => { created.push(options); if (created.length === 1) throw new Error("retry"); return { id: 9 }; } },
     }, async () => ({ recordingState: state, settings: { autoFocusResult, enableAutoDownloadRecording, enableAutoSplitRecording } }), async () => state, async value => { state = value; });
     assert.equal(await open(), true);

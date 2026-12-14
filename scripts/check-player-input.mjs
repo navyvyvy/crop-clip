@@ -97,6 +97,29 @@ const staleStop = new Function(`
 assert.deepEqual(await staleStop('older'), { ok: true }, 'a delayed popup must not stop a replacement recording');
 const reads = [];
 globalThis.chrome = { storage: { local: { get: () => new Promise(resolve => reads.push(resolve)) } } };
+// A queued stop belongs to the recording whose start reply just arrived.
+{
+  const current = { recordingId: 'new', startedAt: 1 };
+  const sent = [];
+  const run = new Function('directSession', 'sent', `
+    const currentRecordingState = { status: 'recording', recordingId: 'new' };
+    let recordingCommandInFlight = null, pendingRecordingTerminalCommand = null;
+    const getDirectRecording = () => directSession;
+    const syncRecordingCommandButtons = () => {}, showPlayerFeedback = () => {};
+    const requestDirectPartStop = () => { throw Error('new recording stopped'); };
+    const sendRuntimeMessage = message => { sent.push(message); return { ok: true }; };
+    ${compile('runRecordingCommand', 'stopDirectRecording')}
+    return async () => {
+      await runRecordingCommand('STOP_RECORDING', 'old');
+      directSession = null;
+      await runRecordingCommand('STOP_RECORDING', 'old');
+    };
+  `)(current, sent);
+  await run();
+  assert.equal(current.stopRequested, undefined);
+  assert.deepEqual(sent, [{ type: 'STOP_RECORDING', recordingId: 'old' }]);
+}
+
 const stateReader = new Function('loadAppState', 'getPlayerRecordingState', `
   let storedStateRevision = 0;
   const RECORDING_STATUS = { idle: 'idle' };

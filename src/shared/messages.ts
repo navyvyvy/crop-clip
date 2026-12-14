@@ -45,7 +45,7 @@ export type BackgroundResultMessage = { type: "BACKGROUND_RESULT"; recordingId: 
   | { action: "settings" }
   | { action: "download"; url: string; filename: string }
   | { action: "downloadStatus"; downloadId: number }
-  | { action: "finish"; failed?: true }
+  | { action: "finish" }
 );
 export type StreamOffsetRequest = { type: "READ_STREAM_OFFSET"; src: string; bufferedOnly?: true };
 export type RecordingStartedMessage = { type: "RECORDING_STARTED"; recordingId: string; startedAt: number };

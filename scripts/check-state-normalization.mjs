@@ -83,7 +83,7 @@ for (const storedRegions of [undefined, null, [], [region]]) {
 }
 
 const active = normalizeRecordingState({ status: 'recording', recordingId: 'recording-tab', startedAt: 1_000, mode: 'full' });
-assert.deepEqual(getPlayerRecordingState(active, 'recording-tab'), { status: 'recording', startedAt: 1_000, mode: 'full' });
+assert.deepEqual(getPlayerRecordingState(active, 'recording-tab'), { status: 'recording', recordingId: 'recording-tab', startedAt: 1_000, mode: 'full' });
 assert.deepEqual(getPlayerRecordingState(active, 'other-tab'), { status: 'idle', recordingElsewhere: true, mode: 'full' });
 assert.deepEqual(getPlayerRecordingState(active), { status: 'idle', recordingElsewhere: true, mode: 'full' });
 assert.deepEqual(getPlayerRecordingState(normalizeRecordingState({ status: 'unexpected', mode: 'full' })), { status: 'idle' });

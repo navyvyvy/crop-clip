@@ -754,9 +754,9 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
     const video = type === "START_FULL_RECORDING" ? findPrimaryVideoElement() : null;
     const message: RecordingControlMessage = type === "START_FULL_RECORDING" && video
       ? { type, playback: { src: video.currentSrc } }
-      : type === "CANCEL_RECORDING" ? { type, recordingId } : { type };
+      : type === "CANCEL_RECORDING" || type === "STOP_RECORDING" ? { type, recordingId } : { type };
     const response = type === "STOP_RECORDING" && getDirectRecording()
-      ? await stopDirectRecording()
+      ? await stopDirectRecording(recordingId)
       : await sendRuntimeMessage<{ recordingId: string }>(message);
     if (!response.ok) throw new Error(response.error);
     if (type === "START_RECORDING" || type === "START_FULL_RECORDING") {
@@ -782,7 +782,7 @@ async function toggleRecording(full = false): Promise<void> {
   }
 
   const type = recording ? "STOP_RECORDING" : full ? "START_FULL_RECORDING" : "START_RECORDING";
-  await runRecordingCommand(type);
+  await runRecordingCommand(type, recording ? currentRecordingState.recordingId : undefined);
 }
 
 async function cancelRecording(event?: KeyboardEvent): Promise<void> {

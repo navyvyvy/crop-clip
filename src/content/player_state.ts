@@ -1,6 +1,6 @@
 import { RECORDING_STATUS, type RecordingState } from "../shared/types.js";
 
-export type PlayerRecordingState = Pick<RecordingState, "status" | "startedAt" | "mode"> & {
+export type PlayerRecordingState = Pick<RecordingState, "status" | "recordingId" | "startedAt" | "mode"> & {
   recordingElsewhere?: boolean;
 };
 
@@ -9,5 +9,5 @@ export function getPlayerRecordingState({ status, recordingId, startedAt, mode }
   if (status === RECORDING_STATUS.recording && (!localRecordingId || recordingId !== localRecordingId)) {
     return { status: RECORDING_STATUS.idle, recordingElsewhere: true, mode };
   }
-  return { status, startedAt, mode };
+  return { status, recordingId, startedAt, mode };
 }
