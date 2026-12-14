@@ -290,8 +290,12 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
     window.testSourceGaps = [];
     let previous;
     const observe = (now, { presentedFrames, mediaTime }) => {
-      if (previous !== undefined && now - previous >= 60) window.testSourceGaps.push({ now, gap: now - previous, mediaTime });
-      previous = now;
+      if (previous && now - previous.now >= 60) window.testSourceGaps.push({
+        now, gap: now - previous.now, mediaTime,
+        mediaGapMs: (mediaTime - previous.mediaTime) * 1000,
+        presentedDelta: presentedFrames - previous.presentedFrames,
+      });
+      previous = { now, mediaTime, presentedFrames };
       window.testSourceFrames = presentedFrames;
       video.requestVideoFrameCallback(observe);
     };
@@ -361,12 +365,14 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   const end = await playbackClock();
   const playedSeconds = end.time - start.time;
   expect(Math.abs(playedSeconds - (end.wall - start.wall))).toBeLessThan(0.5);
-  const sourceGaps = await page.evaluate(({ start, end }) => window.testSourceGaps
-    .filter(({ now }) => now >= start && now <= end)
-    .map(({ now, gap, mediaTime }) => ({ at: (now - start) / 1000, gap, mediaTime })), {
-    start: clicked.wall * 1000, end: end.wall * 1000,
-  });
   const captureStart = startedAt - clicked.timeOrigin;
+  const sourceGaps = await page.evaluate(({ start, end, captureStart }) => window.testSourceGaps
+    .filter(({ now }) => now >= start && now <= end)
+    .map(({ now, ...sample }) => ({
+      ...sample, at: (now - start) / 1000, recordingAt: (now - captureStart) / 1000,
+    })), {
+    start: clicked.wall * 1000, end: end.wall * 1000, captureStart,
+  });
   const openingWrites = sourcePath && await worker.evaluate(async ({ url, start }) => {
     const [tab] = await chrome.tabs.query({ url });
     const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [start], func: start =>
@@ -398,13 +404,17 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   const videoGaps = video.slice(1).map((time, index) => ({ at: video[index] - video[0], gap: time - video[index] }));
   const worstVideoGap = videoGaps.reduce((worst, frame) => frame.gap > worst.gap ? frame : worst, { at: 0, gap: 0 });
   const videoMaxGap = worstVideoGap.gap;
+  // Source timestamps mark the end of a gap, download timestamps its beginning.
+  // This is a wall-clock estimate, not a pass condition (the opening may be trimmed).
+  const overlappingSourceGaps = sourceGaps.filter(({ recordingAt, gap }) =>
+    recordingAt > worstVideoGap.at && recordingAt - gap / 1000 < worstVideoGap.at + videoMaxGap);
   const audioMaxGap = Math.max(0, ...audio.slice(1).map((frame, index) => frame.start - audio[index].end));
   const openingVideoMaxGaps = Array.from({ length: 10 }, (_, second) =>
     Math.max(0, ...videoGaps.filter(frame => Math.floor(frame.at) === second).map(frame => frame.gap)));
   const timingPath = testInfo.outputPath('download-timing.json');
   await fs.writeFile(timingPath, JSON.stringify({
     originalEnabled, playedSeconds, sourceFrames: end.frames - start.frames, videoSeconds, audioSeconds, videoMaxGap, audioMaxGap,
-    videoFrames: video.length, openingVideoMaxGaps, worstVideoGap, freezeReport, sourceGaps, openingWrites,
+    videoFrames: video.length, openingVideoMaxGaps, worstVideoGap, freezeReport, sourceGaps, overlappingSourceGaps, openingWrites,
     startDelaySeconds: captureStart / 1000 - clicked.wall, recordingSeconds, startedAt, savedTiming, preparationStatus, trackEnds,
   }, null, 2));
   await testInfo.attach('download-timing.json', {

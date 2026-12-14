@@ -31,6 +31,11 @@ assert.deepEqual(parseSegmentTimeList("output000.webm,0.000000,3.000000\noutput0
 ]);
 assert.equal(getNextSizeSplitSeconds(10, 40, 50), 7.2);
 assert.equal(getNextSizeSplitSeconds(0.1, 40, 50), 0.1);
+for (const invalid of ["1:75", "0x10", "1e2", "1.5:30", "1:60:00", "0:60.1"]) {
+  assert.ok(Number.isNaN(parseTimeInput(invalid)), invalid);
+}
+assert.equal(parseTimeInput("90.5"), 90.5);
+assert.equal(parseTimeInput("90:01"), 5401);
 assert.equal(parseTimeInput("8.9"), 8.9);
 assert.equal(parseTimeInput("00:08.9"), 8.9);
 assert.equal(parseTimeInput("1:02:03"), 3_723);

@@ -1722,6 +1722,22 @@ async function tryAutomaticSplit(settings: Settings | undefined): Promise<boolea
   return true;
 }
 
+// The worker can recover a lost finish notification without repeating the download.
+let backgroundStatus: "busy" | "complete" | "failed" = "busy";
+if (backgroundResult) {
+  chrome.runtime.onMessage.addListener((request, _sender, reply) => {
+    if (request?.type === "CHECK_BACKGROUND_RESULT" && request.recordingId === recordingId) {
+      reply(backgroundStatus);
+    }
+  });
+}
+
+async function notifyBackgroundFinished(status: "complete" | "failed"): Promise<void> {
+  backgroundStatus = status;
+  // The worker also polls this document on its retry alarm.
+  await sendBackgroundResult({ type: "BACKGROUND_RESULT", action: "finish", recordingId }).catch(() => {});
+}
+
 async function boot(): Promise<void> {
   const settings = backgroundResult
     ? await sendBackgroundResult<Settings>({ type: "BACKGROUND_RESULT", action: "settings", recordingId })
@@ -1804,7 +1820,7 @@ async function boot(): Promise<void> {
       await downloadSourcesAndConfirm(parts.map(getRecordingDownload));
     }
     if (backgroundResult) {
-      await sendBackgroundResult({ type: "BACKGROUND_RESULT", action: "finish", recordingId });
+      await notifyBackgroundFinished("complete");
       return;
     }
     await markAutoDownloadHandled();
@@ -2300,7 +2316,7 @@ setSplitBusy(true);
 void boot().catch(async (error: unknown) => {
   if (resultLifetime.signal.aborted) return;
   if (backgroundResult) {
-    await sendBackgroundResult({ type: "BACKGROUND_RESULT", action: "finish", recordingId, failed: true }).catch(() => {});
+    await notifyBackgroundFinished("failed");
     return;
   }
   hideSplitProgress();

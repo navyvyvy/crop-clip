@@ -11,13 +11,18 @@ function fixture(options = {}) {
   let chunks = [1, 2].map(index => ({ id: `chunk${index}`, recordingId: 'clip', index, mimeType: 'video/webm', extension: 'webm', baseName: 'clip', createdAt: 0, capturedAt: index * 1000, completesBlob: true, blob: new Blob(['saved']) }));
   if (options.awaitingFirstChunk) chunks = [];
   const parts = [], results = [], deleted = [];
+  const local = new Map();
   const session = new Map();
   let recording;
   const env = {
     RECORDING_MODE, STARTUP_TRIM_MIN_SECONDS, STARTUP_TRIM_MAX_SECONDS,
     chrome: {
       storage: {
-        local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+        local: {
+          get: async key => ({ [key]: local.get(key) }),
+          set: async values => { for (const [key, value] of Object.entries(values)) local.set(key, value); },
+          remove: async key => { local.delete(key); },
+        },
         session: {
           get: async key => ({ [key]: session.get(key) }),
           set: async values => { for (const [key, value] of Object.entries(values)) session.set(key, value); },
@@ -36,7 +41,7 @@ function fixture(options = {}) {
       },
     },
     loadRecordingState: async () => state,
-    loadAppState: async () => ({ recordingState: state, settings: { autoFocusResult: true, enableAutoDownloadRecording: options.autoDownload === true } }),
+    loadAppState: async () => ({ recordingState: state, settings: { autoFocusResult: options.focus ?? true, enableAutoDownloadRecording: options.autoDownload === true } }),
     saveRecordingState: async next => {
       if (next.resultTabId !== undefined && options.failResultTabId) {
         options.failResultTabId = false;
@@ -69,9 +74,9 @@ function fixture(options = {}) {
     const RECOVERY_FINALIZE_ATTEMPTS = 3, CHECKPOINT_FINALIZE_DELAY_MS = 0;
     const ok = data => ({ ok: true, data }), fail = error => ({ ok: false, error });
     ${code}
-    return { storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult, finishResultAfterTabExit, restartResultWorker() { launchedResultTab = undefined; } };
+    return { releaseIncompleteFirstBlob, storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult, finishResultAfterTabExit, restartResultWorker() { launchedResultTab = undefined; } };
   `)(env);
-  return { api, parts, results, deleted, options, get chunks() { return chunks; }, get recording() { return recording; }, get state() { return state; }, set state(next) { state = next; } };
+  return { api, session, chrome: env.chrome, parts, results, deleted, options, get chunks() { return chunks; }, get recording() { return recording; }, get state() { return state; }, set state(next) { state = next; } };
 }
 
 test('a failed later checkpoint must preserve previously saved recording data', async () => {
@@ -174,6 +179,77 @@ test('recovery uses only the contiguous prefix ending at a complete blob', async
     }
   }
 });
+
+test('an unfinished first blob releases the lock but keeps its bytes and cannot clear a newer session', async () => {
+  const f = fixture();
+  f.chunks.forEach(chunk => { chunk.completesBlob = false; });
+  await f.api.recoverInterruptedRecording();
+  const scheduled = [];
+  f.chrome.alarms.create = async name => scheduled.push(name);
+  assert.equal(await f.api.releaseIncompleteFirstBlob('clip'), true);
+  assert.equal(f.state.status, 'idle');
+  assert.deepEqual(scheduled, ['delete:clip']);
+  assert.equal(f.chunks.length, 2);
+  assert.equal(f.parts.length, 0);
+  f.state = { status: 'recording', recordingId: 'new' };
+  assert.equal(await f.api.releaseIncompleteFirstBlob('clip'), false);
+  assert.equal(f.state.recordingId, 'new');
+});
+
+for (const scenario of ['lost finish', 'creation failure', 'focus change', 'lost document', 'browser restart', 'failed download']) {
+  test('background delivery: ' + scenario, async () => {
+    const f = fixture({ autoDownload: true, focus: false });
+    const { chrome } = f;
+    let documentUrl, attempts = 0, status = 'busy';
+    const alarms = new Set();
+    chrome.alarms.create = async name => alarms.add(name);
+    chrome.alarms.clear = async name => alarms.delete(name);
+    chrome.runtime.ContextType.OFFSCREEN_DOCUMENT = 'OFFSCREEN_DOCUMENT';
+    chrome.runtime.getContexts = async ({ contextTypes }) =>
+      contextTypes.includes('OFFSCREEN_DOCUMENT') && documentUrl ? [{ documentUrl }] : [];
+    chrome.runtime.sendMessage = async message => {
+      assert.equal(message.recordingId, 'clip');
+      return status;
+    };
+    chrome.offscreen = {
+      Reason: {},
+      async createDocument({ url }) {
+        attempts++;
+        if (scenario === 'creation failure') throw Error('unavailable');
+        documentUrl = url;
+      },
+      async closeDocument() { documentUrl = undefined; },
+    };
+    await f.api.recoverRecording('clip', 5000);
+    if (scenario !== 'creation failure') {
+      assert.ok(alarms.has('retry'));
+      f.api.restartResultWorker();
+      f.options.focus = scenario === 'focus change';
+      await f.api.ensureCompletedRecordingResult();
+      assert.equal(f.results.length, 0);
+      assert.equal(f.state.status, 'completed');
+      if (scenario === 'lost document' || scenario === 'browser restart') documentUrl = undefined;
+      if (scenario === 'browser restart') {
+        f.session.clear();
+        f.api.restartResultWorker();
+      }
+      status = scenario === 'failed download' ? 'failed' : 'complete';
+      await f.api.ensureCompletedRecordingResult();
+    }
+    assert.equal(attempts, 1);
+    assert.equal((await chrome.storage.local.get('background-result:clip'))['background-result:clip'], undefined);
+    assert.equal(f.state.status, 'idle');
+    assert.equal(alarms.has('retry'), false);
+    assert.equal(f.results.length, scenario === 'lost finish' ? 0 : 1);
+    assert.equal(await f.parts[0].blob.text(), 'savedsaved');
+    if (f.results.length) {
+      const params = new URL(f.results[0].url).searchParams;
+      assert.equal(params.has('autoDownload'), false);
+      assert.equal(params.has('autoSplit'), false);
+      assert.equal(params.has('downloadFailed'), scenario !== 'focus change');
+    }
+  });
+}
 
 test('persistent storage failure preserves data and prevents a new start overwriting recovery', async () => {
   const f = fixture({ failFinalize: true });

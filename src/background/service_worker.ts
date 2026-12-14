@@ -106,6 +106,7 @@ async function deleteRecordingNow(recordingId: string): Promise<void> {
   await deleteRecording(recordingId);
   await removeEditOutputs(recordingId);
   await chrome.alarms.clear(getDeleteAlarmName(recordingId));
+  await chrome.storage.local.remove(`background-result:${recordingId}`);
   await chrome.storage.local.remove(getDeleteAlarmName(recordingId));
 }
 
@@ -332,6 +333,21 @@ async function cancelDirectRecording(tabId: number, recordingId?: string): Promi
   return await sendCommandToContentScript(tabId, { type: "CANCEL_DIRECT_RECORDING", recordingId });
 }
 
+// A partial first blob cannot be finalized by freeing disk space. Keep its
+// bytes under the normal deletion grace period without blocking future starts.
+async function releaseIncompleteFirstBlob(recordingId: string): Promise<boolean> {
+  return runRecordingTerminalOperation(recordingId, async () => {
+    await checkpointStores.get(recordingId)?.catch(() => {});
+    const chunks = await getChunksByRecordingId(recordingId);
+    if (!chunks.length || chunks.some(chunk => chunk.completesBlob !== false)) return false;
+    const state = await loadRecordingState();
+    if (state.recordingId !== recordingId || state.status !== RECORDING_STATUS.error) return false;
+    await scheduleRecordingDeletion(recordingId);
+    await saveRecordingState({ status: RECORDING_STATUS.idle });
+    return true;
+  });
+}
+
 async function startRecordingSession(fullPlayer: boolean, sourceTab?: chrome.tabs.Tab, playback?: PlaybackSource): Promise<MessageResponse<{ recordingId: string }>> {
   const tab = await getActiveRecordableTab(sourceTab);
   const tabId = tab.id;
@@ -341,7 +357,8 @@ async function startRecordingSession(fullPlayer: boolean, sourceTab?: chrome.tab
   let state = await loadAppState();
   if (state.recordingState.status === RECORDING_STATUS.error && state.recordingState.recordingId
     && (await getChunksByRecordingId(state.recordingState.recordingId)).length > 0) {
-    if (!await recoverRecording(state.recordingState.recordingId, Date.now())) {
+    const previousId = state.recordingState.recordingId;
+    if (!await recoverRecording(previousId, Date.now()) && !await releaseIncompleteFirstBlob(previousId)) {
       return fail("이전 녹화 데이터를 보존하고 있습니다. 저장 공간을 확보한 뒤 다시 시도하세요.");
     }
     state = await loadAppState();
@@ -519,6 +536,49 @@ async function completeRecording(recording: RecordingRecord): Promise<MessageRes
   return ok();
 }
 
+async function checkBackgroundResult(recordingId: string): Promise<"busy" | "complete" | "failed"> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const status = await Promise.race([
+      chrome.runtime.sendMessage({ type: "CHECK_BACKGROUND_RESULT", recordingId }),
+      new Promise(resolve => { timeout = setTimeout(resolve, 5000); }),
+    ]);
+    return status === "busy" || status === "complete" ? status : "failed";
+  } catch {
+    return "failed";
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function deliverBackgroundResult(id: string, url: string, pending: boolean): Promise<"busy" | "complete" | "failed"> {
+  // Arm before creation so a worker restart or lost finish message cannot strand the clip.
+  await chrome.alarms.create(RESULT_TAB_RETRY_ALARM, { delayInMinutes: RESULT_TAB_RETRY_ALARM_DELAY_MINUTES });
+  const [existing] = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT] });
+  if (existing) {
+    if (!existing.documentUrl?.startsWith(chrome.runtime.getURL("result/result.html?"))
+      || new URL(existing.documentUrl).searchParams.get("id") !== id) return "failed";
+    const status = await checkBackgroundResult(id);
+    if (status !== "busy") await chrome.offscreen.closeDocument();
+    return status;
+  }
+
+  // A vanished document may already have saved a file. Never replay it automatically.
+  if (pending) return "failed";
+  // Keep the attempt across browser restarts until delivery is acknowledged.
+  await chrome.storage.local.set({ [`background-result:${id}`]: true });
+  try {
+    await chrome.offscreen.createDocument({
+      url: `${url}&background=1`,
+      reasons: [chrome.offscreen.Reason.BLOBS, chrome.offscreen.Reason.WORKERS],
+      justification: "Prepare and download the saved clip without opening a browser tab.",
+    });
+    return "busy";
+  } catch {
+    return "failed";
+  }
+}
+
 async function openCompletedRecordingResult(): Promise<boolean> {
   const { recordingState, settings } = await loadAppState();
   if (recordingState.status !== RECORDING_STATUS.completed || !recordingState.recordingId) {
@@ -533,28 +593,33 @@ async function openCompletedRecordingResult(): Promise<boolean> {
   const keepOpen = keepResultOpen ? "&keepOpen=1" : "";
   const autoSplit = settings.enableAutoSplitRecording ? "&autoSplit=1" : "";
   const resultPage = chrome.runtime.getURL("result/result.html");
-  const url = `${resultPage}?id=${encodeURIComponent(recordingState.recordingId)}${source}${autoDownload}${keepOpen}${autoSplit}`;
+  const baseUrl = `${resultPage}?id=${encodeURIComponent(recordingState.recordingId)}${source}`;
+  let url = `${baseUrl}${autoDownload}${keepOpen}${autoSplit}`;
+  let manualResult = false;
 
   try {
     // State persistence can fail after creation. Find the actual result across retries
     // and worker restarts, and ignore tabs that have navigated away from this recording.
     let resultTabId = await findRecordingResultTab(recordingState.recordingId);
-    if (resultTabId === undefined && autoDownload && !keepResultOpen && recordingState.resultTabId === undefined
-      && await getLaunchedResultTabId(recordingState.recordingId) === undefined) {
-      const backgroundUrl = `${url}&background=1`;
-      const [existing] = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT] });
-      if (existing?.documentUrl !== backgroundUrl) {
-        if (existing) await chrome.offscreen.closeDocument();
-        await chrome.offscreen.createDocument({
-          url: backgroundUrl,
-          reasons: [chrome.offscreen.Reason.BLOBS, chrome.offscreen.Reason.WORKERS],
-          justification: "Prepare and download the saved clip without opening a browser tab.",
-        });
-      }
-      await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
+    const knownTabId = await getLaunchedResultTabId(recordingState.recordingId) ?? recordingState.resultTabId;
+    const id = recordingState.recordingId;
+    const key = `background-result:${id}`;
+    const pending = (await chrome.storage.local.get(key))[key] === true;
+    // Respect an existing job even if the user changes preferences during download.
+    if (pending && resultTabId !== undefined) {
+      await finishResultDelivery(id);
       return true;
     }
-    const knownTabId = await getLaunchedResultTabId(recordingState.recordingId) ?? recordingState.resultTabId;
+    if (resultTabId === undefined && knownTabId === undefined && (pending || (autoDownload && !keepResultOpen))) {
+      const status = await deliverBackgroundResult(id, url, pending);
+      if (status === "busy") return true;
+      if (status === "complete" && !settings.autoFocusResult) {
+        await finishResultDelivery(id);
+        return true;
+      }
+      url = status === "complete" ? baseUrl : `${baseUrl}&downloadFailed=1`;
+      manualResult = true;
+    }
     if (resultTabId === undefined && knownTabId !== undefined) {
       const tab = (await chrome.tabs.query({})).find(tab => tab.id === knownTabId);
       if (!tab) {
@@ -565,7 +630,7 @@ async function openCompletedRecordingResult(): Promise<boolean> {
     }
     for (let attempt = 0; resultTabId === undefined && attempt < RESULT_TAB_CREATE_ATTEMPTS; attempt += 1) {
       try {
-        resultTabId = (await chrome.tabs.create({ url, active: settings.autoFocusResult })).id;
+        resultTabId = (await chrome.tabs.create({ url, active: settings.autoFocusResult || manualResult })).id;
       } catch {
         if (attempt + 1 < RESULT_TAB_CREATE_ATTEMPTS) {
           await delay(RESULT_TAB_RETRY_DELAY_MS * (attempt + 1));
@@ -577,7 +642,7 @@ async function openCompletedRecordingResult(): Promise<boolean> {
       await chrome.storage.session.set({ [getResultTabSessionKey(recordingState.recordingId)]: resultTabId }).catch(() => {});
       const latestState = await loadRecordingState();
       if (latestState.status === RECORDING_STATUS.completed && latestState.recordingId === recordingState.recordingId) {
-        if (settings.enableAutoDownloadRecording) {
+        if (settings.enableAutoDownloadRecording && !manualResult) {
           await saveRecordingState({ ...latestState, resultTabId });
         } else {
           await finishResultDelivery(recordingState.recordingId);
@@ -614,6 +679,7 @@ async function finishResultDelivery(recordingId: string): Promise<MessageRespons
     await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
   }
   if (launchedResultTab?.recordingId === recordingId) launchedResultTab = undefined;
+  await chrome.storage.local.remove(`background-result:${recordingId}`).catch(() => {});
   await chrome.storage.session.remove(getResultTabSessionKey(recordingId)).catch(() => {});
   return ok();
 }
@@ -983,17 +1049,9 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         const [item] = await chrome.downloads.search({ id: message.downloadId });
         sendResponse(ok(item?.state ?? "interrupted"));
       } else {
-        const { settings } = await loadAppState();
-        if (settings.autoFocusResult || message.failed) {
-          url.searchParams.delete("background");
-          url.searchParams.delete("autoDownload");
-          url.searchParams.delete("autoSplit");
-          if (message.failed) url.searchParams.set("downloadFailed", "1");
-          await chrome.tabs.create({ url: url.href, active: true });
-        }
-        const response = await finishResultDelivery(message.recordingId);
-        sendResponse(response);
-        await chrome.offscreen.closeDocument();
+        // Serialize with document creation and any simultaneous retry alarm.
+        await resultTabLaunchPromise;
+        sendResponse(await ensureCompletedRecordingResult() ? ok() : fail("저장 결과를 확인하지 못했습니다."));
       }
       return;
     }

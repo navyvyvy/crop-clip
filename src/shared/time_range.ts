@@ -114,14 +114,14 @@ export function parseSegmentTimeList(value: string): TimeRange[] {
 
 export function parseTimeInput(value: string): number {
   const tokens = value.trim().split(":");
-  if (tokens.length === 0 || tokens.length > MAX_TIME_INPUT_PARTS || tokens.some((token) => token.trim() === "")) {
-    return Number.NaN;
+  if (tokens.length > MAX_TIME_INPUT_PARTS) return Number.NaN;
+  for (const [index, token] of tokens.entries()) {
+    const last = index === tokens.length - 1;
+    if (!(last ? /^\d+(?:\.\d+)?$/ : /^\d+$/).test(token)) return Number.NaN;
+    if (index > 0 && Number(token) >= SECONDS_PER_MINUTE) return Number.NaN;
   }
-  const parts = tokens.map(Number);
-  if (parts.some((part) => !Number.isFinite(part) || part < 0)) {
-    return Number.NaN;
-  }
-  return parts.reduce((total, part) => total * SECONDS_PER_MINUTE + part, 0);
+  const seconds = tokens.reduce((total, token) => total * SECONDS_PER_MINUTE + Number(token), 0);
+  return Number.isFinite(seconds) ? seconds : Number.NaN;
 }
 
 export function formatElapsed(ms: number): string {

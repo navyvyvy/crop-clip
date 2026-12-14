@@ -18,7 +18,8 @@ export const test = base.extend({
       URL.createObjectURL = blob => { const url = create(blob); live.add(url); return url; };
       URL.revokeObjectURL = url => { live.delete(url); revoke(url); };
     });
-    await context.tracing.start({ screenshots: true, snapshots: true });
+    // A trace screencast competes with the recorder for frame delivery.
+    await context.tracing.start({ screenshots: process.env.CROPCLIP_TRACE_SCREENSHOTS === '1', snapshots: true });
     try {
       const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
       const page = await context.newPage();
