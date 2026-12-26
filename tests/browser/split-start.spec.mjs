@@ -26,17 +26,17 @@ function firstSyncSample(bytes) {
   throw Error('Missing video track');
 }
 
-async function prepareSplitSource(result, base, sizeMode = false, large = false) {
+async function prepareSplitSource(result, base, sizeMode = false, large = false, seconds = 9) {
   await result.goto(base);
-  const source = await result.evaluate(async ({ sizeMode, large }) => {
+  const source = await result.evaluate(async ({ sizeMode, large, seconds }) => {
     const { loadFfmpeg, readFfmpegBlob, releaseFfmpeg } = await import('/result/ffmpeg.js');
     const { putRecording, putPart } = await import('/shared/idb.js');
     const ffmpeg = await loadFfmpeg(() => {});
     try {
       // Sparse keyframes keep the tests sensitive to decoding dependencies.
       const code = await ffmpeg.exec([
-        '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30:duration=9',
-        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=9',
+        '-f', 'lavfi', '-i', `testsrc2=size=160x90:rate=30:duration=${seconds}`,
+        '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds}`,
         '-c:v', 'libx264', '-preset', 'ultrafast', '-g', sizeMode ? '60' : '120', '-keyint_min', sizeMode ? '60' : '120', '-sc_threshold', '0',
         ...(sizeMode ? ['-b:v', '2M', '-minrate', '2M', '-maxrate', '2M', '-bufsize', '2M', '-x264-params', 'nal-hrd=cbr'] : []),
         '-c:a', 'libopus', '-f', 'matroska', 'source.webm',
@@ -50,13 +50,13 @@ async function prepareSplitSource(result, base, sizeMode = false, large = false)
         blob = new Blob([blob, padding], { type: blob.type });
       }
       const id = crypto.randomUUID(), createdAt = Date.now();
-      await putRecording({ id, createdAt, endedAt: createdAt + 9000, totalSize: blob.size, actualExtension: 'webm' });
+      await putRecording({ id, createdAt, endedAt: createdAt + seconds * 1000, totalSize: blob.size, actualExtension: 'webm' });
       await putPart({ id: crypto.randomUUID(), recordingId: id, index: 0, filename: 'motion_20260717_120000_45s.webm',
         mimeType: 'video/webm', extension: 'webm', size: blob.size, blob, createdAt, seekMetadataVersion: large ? undefined : 1 });
       const hash = large ? undefined : Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))).join(',');
       return { id, bytes: blob.size, hash };
     } finally { await releaseFfmpeg(); }
-  }, { sizeMode, large });
+  }, { sizeMode, large, seconds });
   await result.goto(`${base}?id=${source.id}`);
   await expect(result.locator('#split-button')).toBeEnabled({ timeout: 30000 });
   await expect.poll(() => result.locator('#preview-video').evaluate(video => video.readyState >= 2 && video.duration > 8)).toBe(true);
@@ -81,6 +81,7 @@ test('automatic splitting shares the result settings and downloads only the requ
     window.testAutomaticSplitFilenames = [];
     const download = chrome.downloads.download.bind(chrome.downloads);
     chrome.downloads.download = async options => {
+      window.previewBeforeFirstDownload ??= document.getElementById('preview-video').hasAttribute('src');
       const id = await download(options);
       window.testAutomaticSplitFilenames.push(options.filename);
       return id;
@@ -100,14 +101,16 @@ test('automatic splitting shares the result settings and downloads only the requ
 
   const cases = [
     { enabled: false, threshold: 1, mode: 'half', count: 0 },
-    { enabled: true, threshold: 10, mode: 'half', count: 0, download: true },
+    { enabled: true, threshold: 32, mode: 'thirds', count: 3 },
+    { enabled: true, threshold: 32, mode: 'half', count: 2, download: true },
     { enabled: true, threshold: 8, mode: 'half', count: 2 },
+    { enabled: true, threshold: 10, mode: 'interval', count: 0, download: true },
+    { enabled: true, threshold: 2, mode: 'interval', count: 5, download: true },
     { enabled: true, threshold: 8, mode: 'duration', count: 3 },
-    { enabled: true, threshold: 8, mode: 'thirds', count: 3, download: true },
-    { enabled: true, threshold: 8, mode: 'quarters', format: 'webm', count: 4, download: true },
+    { enabled: true, threshold: 32, mode: 'quarters', format: 'webm', count: 4, download: true },
     { enabled: true, threshold: 999, mode: 'size', maxMegabytes: 40, count: 0, download: true },
     { enabled: true, threshold: 999, mode: 'size', maxMegabytes: 1, download: true },
-    { enabled: true, threshold: 8, mode: 'half', count: 2, download: true, autoFocus: false },
+    { enabled: true, threshold: 32, mode: 'thirds', count: 3, download: true, autoFocus: false },
   ];
   const downloaded = () => worker.evaluate(async () => (await chrome.downloads.search({ state: 'complete' })).map(item => item.filename));
   for (const scenario of cases) {
@@ -138,7 +141,7 @@ test('automatic splitting shares the result settings and downloads only the requ
       await expect(result.locator('#result-loading-message')).toHaveText('녹화 파일을 자동으로 나누는 중입니다.');
       await expect.poll(() => result.evaluate(() => Boolean(window.resumeAutomaticSplit))).toBe(true);
       expect(await result.evaluate(async () => (await chrome.tabs.getCurrent())?.active)).toBe(autoFocus);
-      if (autoFocus) await expect.poll(() => result.locator('#preview-video').evaluate(video => video.readyState)).toBeGreaterThanOrEqual(2);
+      await expect(result.locator('#preview-video')).not.toHaveAttribute('src');
       await result.evaluate(() => window.resumeAutomaticSplit());
     }
     await expect(result.locator('#result-loading')).toBeHidden({ timeout: 60_000 });
@@ -156,7 +159,11 @@ test('automatic splitting shares the result settings and downloads only the requ
       await expect(result.locator('#split-status')).toHaveText(`자동 분할 완료 · ${count}개`);
       await expect(segments.first()).toHaveText(/^0:00 - 0:[\d.]+ · [\d.]+초 · /);
     }
-    if (mode === 'duration') await expect(segments.last()).toHaveText(/^0:08 - 0:09(?:\.\d)? · 1\.0초 · /);
+    if (mode === 'interval' && count) {
+      await expect(result.getByRole('spinbutton', { name: '나누기 값' })).toHaveValue(String(threshold));
+      await expect(segments.first()).toHaveText(/^0:00 - 0:02 · 2\.0초 · /);
+    }
+    if (mode === 'duration' || (mode === 'interval' && count)) await expect(segments.last()).toHaveText(/^0:08 - 0:09(?:\.\d)? · 1\.0초 · /);
     const files = await downloaded();
     expect(files).toHaveLength(previousFiles.length + (download ? Math.max(1, count) : 0));
     if (maxMegabytes === 1) {
@@ -165,6 +172,8 @@ test('automatic splitting shares the result settings and downloads only the requ
       }
     }
     if (download) {
+      expect(await result.evaluate(() => window.previewBeforeFirstDownload)).toBe(false);
+      await expect.poll(() => result.locator('#preview-video').evaluate(video => video.readyState)).toBeGreaterThanOrEqual(2);
       const names = await result.evaluate(() => window.testAutomaticSplitFilenames);
       if (count) expect(names).toEqual(Array.from({ length: count }, (_, index) =>
         `motion_20260717_120000_${String(count - index).padStart(3, '0')}.${format}`));
@@ -177,6 +186,31 @@ test('automatic splitting shares the result settings and downloads only the requ
     }
     await result.close();
   }
+});
+
+test('a 32 second interval keeps the last six seconds of a 70 second recording', async ({ extension }) => {
+  const { context, worker } = extension;
+  const base = `chrome-extension://${new URL(worker.url()).host}/result/result.html`;
+  const seed = await context.newPage();
+  const { id } = await prepareSplitSource(seed, base, false, false, 70);
+  await worker.evaluate(() => chrome.storage.local.set({
+    settings: { enableAutoSplitRecording: true, autoSplitMode: 'duration', autoSplitAfterSeconds: 75, autoSplitIntervalSeconds: 32 },
+  }));
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${new URL(worker.url()).host}/popup/popup.html`);
+  await popup.getByRole('tab', { name: '저장·분할' }).click();
+  const fields = popup.locator('#auto-split-time-options input:visible');
+  const result = await context.newPage();
+  await result.goto(`${base}?id=${id}&autoSplit=1`);
+  await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30000 });
+  await expect(fields).toHaveCount(1);
+  await expect(fields).toHaveValue('32');
+  await expect(popup.locator('#auto-split-time-mode')).toHaveValue('interval');
+  await expect(result.locator('#split-files-list .split-chip-meta')).toHaveText([
+    /^0:00 - 0:32 · 32\.0초 · /,
+    /^0:32 - 1:04 · 32\.0초 · /,
+    /^1:04 - 1:10(?:\.\d)? · 6\.0초 · /,
+  ], { timeout: 60000 });
 });
 
 test('screen recording fallback keeps its notice distinct from an automatic split timeout', async ({ extension }) => {

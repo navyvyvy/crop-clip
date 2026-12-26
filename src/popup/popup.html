@@ -347,35 +347,26 @@
                   </span>
                 </div>
                 <div id="auto-split-time-options" class="auto-split-options">
-                  <div id="auto-split-threshold-row" class="setting-row">
-                    <label class="setting-title" for="auto-split-threshold">이 시간 초과 시 분할</label>
-                    <span class="seek-field">
-                      <button id="auto-split-threshold-decrease" type="button" aria-label="자동 분할 기준 시간 줄이기">−</button>
-                      <input id="auto-split-threshold" type="number" min="1" step="1" />
-                      <span>초</span>
-                      <button id="auto-split-threshold-increase" type="button" aria-label="자동 분할 기준 시간 늘리기">+</button>
-                    </span>
-                  </div>
                   <div class="setting-row">
                     <label class="setting-title" for="auto-split-time-mode">시간 나누기</label>
                     <div class="seek-field split-time-picker">
                       <button id="auto-split-time-previous" type="button" aria-label="이전 시간 나누기 방식">‹</button>
-                      <select id="auto-split-time-mode" class="setting-select split-time-select" aria-controls="auto-split-interval-row">
+                      <select id="auto-split-time-mode" class="setting-select split-time-select" aria-controls="auto-split-threshold-row">
+                        <option value="interval">일정 간격</option>
                         <option value="half">절반</option>
                         <option value="thirds">3분할</option>
                         <option value="quarters">4분할</option>
-                        <option value="duration">직접 입력</option>
                       </select>
                       <button id="auto-split-time-next" type="button" aria-label="다음 시간 나누기 방식">›</button>
                     </div>
                   </div>
-                  <div id="auto-split-interval-row" class="setting-row" hidden>
-                    <label class="setting-title" for="auto-split-interval">파일당 시간</label>
+                  <div id="auto-split-threshold-row" class="setting-row" hidden>
+                    <label class="setting-title" for="auto-split-threshold">분할 간격</label>
                     <span class="seek-field">
-                      <button id="auto-split-interval-decrease" type="button" aria-label="파일당 시간 줄이기">−</button>
-                      <input id="auto-split-interval" type="number" min="1" step="1" />
+                      <button id="auto-split-threshold-decrease" type="button" aria-label="분할 간격 줄이기">−</button>
+                      <input id="auto-split-threshold" type="number" min="1" step="1" />
                       <span>초</span>
-                      <button id="auto-split-interval-increase" type="button" aria-label="파일당 시간 늘리기">+</button>
+                      <button id="auto-split-threshold-increase" type="button" aria-label="분할 간격 늘리기">+</button>
                     </span>
                   </div>
                 </div>

@@ -43,10 +43,16 @@ assert.equal(normalizeSettings({ originalStreamUnlimited: 'true' }).originalStre
 assert.equal(normalizeSettings({ showRecordingSize: true }).showRecordingSize, true);
 assert.equal(normalizeSettings({ enableAutoDownloadRecording: true }).autoFocusResult, true);
 assert.equal(normalizeSettings({ autoFocusResult: false, keepResultOpenOnAutoDownload: true }).autoFocusResult, false);
-assert.equal(normalizeSettings({ autoSplitMode: 'wrong' }).autoSplitMode, 'half');
+assert.equal(normalizeSettings({ autoSplitMode: 'wrong' }).autoSplitMode, 'interval');
+assert.equal(normalizeSettings({ autoSplitMode: 'half' }).autoSplitMode, 'half');
 assert.equal(normalizeSettings({ enableAutoSplitRecording: true }).autoSplitAfterSeconds, 35);
 assert.equal(normalizeSettings({ autoSplitMode: 'thirds', autoSplitAfterSeconds: 41.5 }).autoSplitAfterSeconds, 42);
-assert.equal(normalizeSettings({ autoSplitIntervalSeconds: -1 }).autoSplitIntervalSeconds, 1);
+const migrated = normalizeSettings({ autoSplitMode: 'duration', autoSplitAfterSeconds: 75, autoSplitIntervalSeconds: 32 });
+assert.equal(migrated.autoSplitMode, 'interval');
+assert.equal(migrated.autoSplitAfterSeconds, 32);
+assert.deepEqual(normalizeSettings(migrated), migrated);
+assert.equal(normalizeSettings({ autoSplitMode: 'half', autoSplitAfterSeconds: 75, autoSplitIntervalSeconds: 32 }).autoSplitAfterSeconds, 75);
+assert.equal(normalizeSettings({ autoSplitMode: 'duration', autoSplitIntervalSeconds: -1 }).autoSplitAfterSeconds, 1);
 assert.equal(normalizeSettings({ autoSplitMode: 'size', autoSplitMaxMegabytes: -10 }).autoSplitMaxMegabytes, 1);
 assert.equal(normalizeSettings({ autoSplitMode: 'quarters' }).autoSplitMode, 'quarters');
 assert.equal(normalizeSettings({ autoSplitFormat: 'webm' }).autoSplitFormat, 'webm');

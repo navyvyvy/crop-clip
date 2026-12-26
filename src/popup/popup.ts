@@ -27,13 +27,10 @@ const elements = {
   autoSplitTimeOptions: document.getElementById("auto-split-time-options") as HTMLDivElement,
   autoSplitSizeOptions: document.getElementById("auto-split-size-options") as HTMLDivElement,
   autoSplitFormats: Array.from(document.querySelectorAll<HTMLInputElement>('input[name="auto-split-format"]')),
+  autoSplitThresholdRow: document.getElementById("auto-split-threshold-row") as HTMLDivElement,
   autoSplitThreshold: document.getElementById("auto-split-threshold") as HTMLInputElement,
   autoSplitThresholdDecrease: document.getElementById("auto-split-threshold-decrease") as HTMLButtonElement,
   autoSplitThresholdIncrease: document.getElementById("auto-split-threshold-increase") as HTMLButtonElement,
-  autoSplitIntervalRow: document.getElementById("auto-split-interval-row") as HTMLDivElement,
-  autoSplitInterval: document.getElementById("auto-split-interval") as HTMLInputElement,
-  autoSplitIntervalDecrease: document.getElementById("auto-split-interval-decrease") as HTMLButtonElement,
-  autoSplitIntervalIncrease: document.getElementById("auto-split-interval-increase") as HTMLButtonElement,
   autoSplitMaxMegabytes: document.getElementById("auto-split-max-megabytes") as HTMLInputElement,
   autoSplitSizeDecrease: document.getElementById("auto-split-size-decrease") as HTMLButtonElement,
   autoSplitSizeIncrease: document.getElementById("auto-split-size-increase") as HTMLButtonElement,
@@ -141,16 +138,6 @@ const integerControls = [
     input: elements.autoSplitThreshold,
     decrease: elements.autoSplitThresholdDecrease,
     increase: elements.autoSplitThresholdIncrease,
-    min: 1,
-    max: Infinity,
-    fallback: undefined,
-  },
-  {
-    setting: "autoSplitIntervalSeconds",
-    isEnabled: (settings: Settings) => settings.enableAutoSplitRecording,
-    input: elements.autoSplitInterval,
-    decrease: elements.autoSplitIntervalDecrease,
-    increase: elements.autoSplitIntervalIncrease,
     min: 1,
     max: Infinity,
     fallback: undefined,
@@ -265,7 +252,7 @@ function showError(message = ""): void {
 
 function showFpsWarning(settings: Settings): void {
   if (settings.enable60fps && settings.videoBitsPerSecond < FPS_WARNING_VIDEO_BITS_PER_SECOND) {
-    elements.fpsWarning.textContent = `60fps는 높음 / ${formatBitrateMbps(FPS_WARNING_VIDEO_BITS_PER_SECOND / BITS_PER_MEGABIT)} Mbps 이상을 권장합니다.`;
+    elements.fpsWarning.textContent = `60fps 녹화에는 ${formatBitrateMbps(FPS_WARNING_VIDEO_BITS_PER_SECOND / BITS_PER_MEGABIT)} Mbps 이상의 비트레이트를 권장합니다.`;
     return;
   }
 
@@ -277,7 +264,7 @@ function showBitrateRangeWarning(): void {
 }
 
 function formatBitrateMbps(value: number): string {
-  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(1)));
+  return String(Number(value.toFixed(6)));
 }
 
 type IntegerSetting = typeof integerControls[number]["setting"];
@@ -285,7 +272,7 @@ type NumericSetting = IntegerSetting | "videoBitsPerSecond";
 type OptimisticSetting = NumericSetting | "autoSplitMode";
 
 const pendingSettings = new Map<OptimisticSetting, { value: Settings[OptimisticSetting] }>();
-let lastAutoSplitTimeMode: Exclude<AutoSplitMode, "size"> = "half";
+let lastAutoSplitTimeMode: Exclude<AutoSplitMode, "size"> = "interval";
 
 function getVisibleSetting<Key extends OptimisticSetting>(settings: Settings, key: Key, fallback?: Settings[Key]): Settings[Key] {
   return (pendingSettings.get(key)?.value as Settings[Key] | undefined) ?? fallback ?? settings[key];
@@ -304,7 +291,7 @@ function renderAutoSplitMode(): void {
   elements.autoSplitTimeMode.value = lastAutoSplitTimeMode;
   elements.autoSplitTimeOptions.hidden = mode === "size";
   elements.autoSplitSizeOptions.hidden = mode !== "size";
-  elements.autoSplitIntervalRow.hidden = mode !== "duration";
+  elements.autoSplitThresholdRow.hidden = mode !== "interval";
 }
 
 function syncPresetUi(settings: Settings, editingField: Element | null = null): void {
@@ -375,13 +362,13 @@ function renderState(): void {
 }
 
 async function stepBitrate(direction: -1 | 1): Promise<void> {
-  const current = Number(elements.customVideoBitrateInput.value || Number.NaN);
+  const current = readBitrateMbps();
   const fallback = getVisibleSetting(appState.settings, "videoBitsPerSecond") / BITS_PER_MEGABIT;
   const next = Math.min(
     MAX_VIDEO_MEGABITS_PER_SECOND,
     Math.max(
       MIN_VIDEO_MEGABITS_PER_SECOND,
-      (Number.isFinite(current) ? current : fallback) + direction * BITRATE_STEP_MEGABITS_PER_SECOND,
+      (current ?? fallback) + direction * BITRATE_STEP_MEGABITS_PER_SECOND,
     ),
   );
 
@@ -461,9 +448,10 @@ function saveNumericSetting(key: NumericSetting, value: number, input: HTMLInput
   });
 }
 
-function saveVideoBitrate(value: number): Promise<void> {
-  return saveNumericSetting("videoBitsPerSecond", value, elements.customVideoBitrateInput,
+async function saveVideoBitrate(value: number): Promise<void> {
+  await saveNumericSetting("videoBitsPerSecond", value, elements.customVideoBitrateInput,
     bits => formatBitrateMbps(bits / BITS_PER_MEGABIT));
+  showFpsWarning(appState.settings);
 }
 
 function renderShortcutList(focusAction?: string): void {
@@ -513,32 +501,25 @@ function renderShortcutList(focusAction?: string): void {
   focusButton?.focus({ preventScroll: true });
 }
 
-function sanitizeBitrateInput(): void {
-  const sanitized = elements.customVideoBitrateInput.value
-    .replace(/[^\d.]/g, "")
-    .replace(/(\..*)\./g, "$1");
-  if (!sanitized) {
-    elements.customVideoBitrateInput.value = "";
-    return;
-  }
-
-  elements.customVideoBitrateInput.value = Number(sanitized) > MAX_VIDEO_MEGABITS_PER_SECOND
-    ? String(MAX_VIDEO_MEGABITS_PER_SECOND)
-    : sanitized;
+function readBitrateMbps(): number | undefined {
+  const text = elements.customVideoBitrateInput.value.trim();
+  if (!/^\d*\.?\d*$/.test(text)) return undefined;
+  const value = Number(text);
+  return value >= MIN_VIDEO_MEGABITS_PER_SECOND && value <= MAX_VIDEO_MEGABITS_PER_SECOND ? value : undefined;
 }
 
 function persistBitrateInput(commit: boolean): void {
-  sanitizeBitrateInput();
-  const value = Number(elements.customVideoBitrateInput.value);
-  if (!Number.isFinite(value) || value < MIN_VIDEO_MEGABITS_PER_SECOND) {
+  const value = readBitrateMbps();
+  if (value === undefined) {
     if (commit) {
       renderBitrateInput(appState.settings, null);
       showBitrateRangeWarning();
     }
     return;
   }
-  if (commit) elements.customVideoBitrateInput.value = formatBitrateMbps(value);
-  void saveVideoBitrate(Math.round(value * BITS_PER_MEGABIT));
+  const bits = Math.round(value * BITS_PER_MEGABIT);
+  if (commit) elements.customVideoBitrateInput.value = formatBitrateMbps(bits / BITS_PER_MEGABIT);
+  void saveVideoBitrate(bits);
 }
 
 async function withCommandInFlight<T>(command: () => Promise<T>): Promise<T | undefined> {

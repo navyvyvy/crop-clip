@@ -638,6 +638,93 @@ test('missing and malformed settings recover in the popup and player', async ({ 
   await expect(popup.locator('#custom-video-bitrate-input')).toHaveValue('8');
 });
 
+test('pasting a negative bitrate preserves the previous value after blur and reopening', async ({ extension }) => {
+  const { context, worker } = extension;
+  const url = `chrome-extension://${new URL(worker.url()).host}/popup/popup.html`;
+  const popup = await context.newPage();
+  await popup.goto(url);
+  const input = popup.locator('#custom-video-bitrate-input');
+  await expect(input).toHaveValue('8');
+  await input.fill('5.99');
+  await input.press('Tab');
+  const saved = () => worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings.videoBitsPerSecond);
+  await expect.poll(saved).toBe(5_990_000);
+  await popup.evaluate(() => {
+    const source = document.createElement('input');
+    source.value = '-2';
+    document.body.append(source);
+    source.select();
+  });
+  await popup.keyboard.press('ControlOrMeta+c');
+  await input.selectText();
+  await input.press('ControlOrMeta+v');
+  const pasted = await input.inputValue();
+  await input.press('Tab');
+  const afterBlur = await input.inputValue();
+  const warning = await popup.locator('#fps-warning').textContent();
+  await popup.close();
+  const reopened = await context.newPage();
+  await reopened.goto(url);
+  const field = reopened.locator('#custom-video-bitrate-input');
+  await expect(field).not.toHaveValue('');
+  expect({ pasted, afterBlur, warning, reopened: await field.inputValue(), saved: await saved() }).toEqual({
+    pasted: '-2', afterBlur: '5.99', warning: '비트레이트는 0.1 ~ 16 Mbps 사이로 입력해 주세요.',
+    reopened: '5.99', saved: 5_990_000,
+  });
+  await reopened.locator('#bitrate-decrease-button').click();
+  await expect.poll(saved).toBe(5_490_000);
+});
+
+test('60fps bitrate guidance follows the numeric input, range recovery and saved settings', async ({ extension }) => {
+  const { context, worker } = extension;
+  const url = `chrome-extension://${new URL(worker.url()).host}/popup/popup.html`;
+  let popup = await context.newPage();
+  await popup.goto(url);
+  const input = () => popup.locator('#custom-video-bitrate-input');
+  const warning = () => popup.locator('#fps-warning');
+  const toggle = value => popup.locator(`label:has(input[name="fps-mode"][value="${value}"])`).click();
+  const saved = () => worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings.videoBitsPerSecond);
+  const guidance = '60fps 녹화에는 6 Mbps 이상의 비트레이트를 권장합니다.';
+  const range = '비트레이트는 0.1 ~ 16 Mbps 사이로 입력해 주세요.';
+  await expect(input()).toHaveValue('8');
+  await expect(warning()).toHaveText('');
+  await input().fill('5.9');
+  await expect.poll(saved).toBe(5_900_000);
+  await expect(warning()).toHaveText('');
+  await toggle('on');
+  await expect(warning()).toHaveText(guidance);
+  await toggle('off');
+  await expect(warning()).toHaveText('');
+  await toggle('on');
+  await expect(warning()).toHaveText(guidance);
+  for (const value of ['6', '8', '16', '0.1', '5.99', '5.9']) {
+    await input().fill(value);
+    await input().press('Tab');
+    await expect(input()).toHaveValue(value);
+    await expect.poll(saved).toBe(Number(value) * 1_000_000);
+    await expect(warning()).toHaveText(Number(value) < 6 ? guidance : '');
+  }
+  for (const invalid of ['0', '17', '', '-2', '−2', '1.2.3', '1e1']) {
+    await input().fill(invalid);
+    await input().press('Tab');
+    await expect(input()).toHaveValue('5.9');
+    await expect(warning()).toHaveText(range);
+    expect(await saved()).toBe(5_900_000);
+    await input().fill('5.9');
+    await expect(warning()).toHaveText(guidance);
+  }
+  await popup.close();
+  popup = await context.newPage();
+  await popup.goto(url);
+  await expect(input()).toHaveValue('5.9');
+  await expect(popup.locator('input[name="fps-mode"][value="on"]')).toBeChecked();
+  await expect(warning()).toHaveText(guidance);
+  await popup.locator('#bitrate-increase-button').click();
+  await expect(input()).toHaveValue('6.4');
+  await expect(warning()).toHaveText('');
+  await expect.poll(saved).toBe(6_400_000);
+});
+
 test('settings updates preserve an unfinished bitrate edit and other preferences', async ({ extension }) => {
   const { context, worker, page } = extension;
   const popup = await context.newPage();
@@ -844,11 +931,11 @@ test('popup settings persist and only the recording size toggle stays editable d
   await expect.poll(async () => (await readSettings()).enableAutoDownloadRecording).toBe(true);
   await popup.locator('label:has(input[name="auto-split"][value="on"])').click();
   const splitFormat = popup.getByRole('radiogroup', { name: '분할 저장 형식' });
-  await expect(timeSplit).toHaveValue('half');
+  await expect(timeSplit).toHaveValue('interval');
   await expect(timeSplit).toBeEnabled();
   await expect(splitMode.locator('input[name="auto-split-kind"][value="duration"]')).toBeChecked();
-  await expect(timeSplit.getByRole('option')).toHaveText(['절반', '3분할', '4분할', '직접 입력']);
-  await expect(popup.locator('#auto-split-interval-row')).toBeHidden();
+  await expect(timeSplit.getByRole('option')).toHaveText(['일정 간격', '절반', '3분할', '4분할']);
+  await expect(popup.locator('#auto-split-time-options input:visible')).toHaveCount(1);
   await expect(splitFormat.getByRole('radio', { name: 'MP4' })).toBeChecked();
   expect(await splitLayout()).toEqual(initialSplitLayout);
   const formatPosition = () => splitFormat.evaluate(select => {
@@ -864,26 +951,39 @@ test('popup settings persist and only the recording size toggle stays editable d
   const previousTimeMode = popup.getByRole('button', { name: '이전 시간 나누기 방식' });
   const nextTimeMode = popup.getByRole('button', { name: '다음 시간 나누기 방식' });
   await previousTimeMode.click();
-  await expect(timeSplit).toHaveValue('duration');
-  await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('duration');
+  await expect(timeSplit).toHaveValue('quarters');
+  await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('quarters');
+  await nextTimeMode.click();
+  await expect(timeSplit).toHaveValue('interval');
+  const spacing = popup.getByRole('spinbutton', { name: '분할 간격' });
+  await expect(spacing).toHaveValue('35');
+  await spacing.fill('32');
+  await spacing.press('Enter');
+  await expect.poll(readSettings).toMatchObject({ autoSplitMode: 'interval', autoSplitAfterSeconds: 32 });
   await nextTimeMode.click();
   await expect(timeSplit).toHaveValue('half');
   await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('half');
-  const threshold = popup.getByRole('spinbutton', { name: '이 시간 초과 시 분할' });
-  const increaseThreshold = popup.getByRole('button', { name: '자동 분할 기준 시간 늘리기' });
-  const decreaseThreshold = popup.getByRole('button', { name: '자동 분할 기준 시간 줄이기' });
-  await expect(threshold).toHaveValue('35');
+  const intervalRow = popup.locator('#auto-split-threshold-row');
+  await expect(intervalRow).toBeHidden();
+  for (const mode of ['thirds', 'quarters']) {
+    await timeSplit.selectOption(mode);
+    await expect.poll(readSettings).toMatchObject({ autoSplitMode: mode, autoSplitAfterSeconds: 32 });
+    await expect(intervalRow).toBeHidden();
+  }
+  await timeSplit.selectOption('interval');
+  await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('interval');
+  const increaseThreshold = popup.getByRole('button', { name: '분할 간격 늘리기' });
+  const decreaseThreshold = popup.getByRole('button', { name: '분할 간격 줄이기' });
+  await expect(spacing).toHaveValue('32');
+  await spacing.fill('35');
+  await spacing.press('Enter');
   await increaseThreshold.click();
   await expect.poll(async () => (await readSettings()).autoSplitAfterSeconds).toBe(36);
   await decreaseThreshold.click();
   await expect.poll(async () => (await readSettings()).autoSplitAfterSeconds).toBe(35);
-  await threshold.fill('75');
-  await threshold.press('Enter');
+  await spacing.fill('75');
+  await spacing.press('Enter');
   await expect.poll(async () => (await readSettings()).autoSplitAfterSeconds).toBe(75);
-  await timeSplit.selectOption('quarters');
-  await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('quarters');
-  await timeSplit.selectOption('duration');
-  await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('duration');
   await worker.evaluate(() => {
     const set = chrome.storage.local.set.bind(chrome.storage.local);
     chrome.storage.local.set = async items => {
@@ -895,22 +995,22 @@ test('popup settings persist and only the recording size toggle stays editable d
   });
   await choose('auto-split-kind', 'size');
   await expect(popup.locator('#auto-split-max-megabytes')).toBeVisible();
-  await expect(threshold).toBeHidden();
+  await expect(popup.locator('#auto-split-threshold')).toBeHidden();
   await expect(timeSplit).toBeHidden();
   expect(await formatPosition()).toEqual(initialFormatPosition);
   await expect.poll(() => worker.evaluate(() => Boolean(globalThis.finishSizeSetting))).toBe(true);
   await choose('auto-split-kind', 'duration');
-  await expect(popup.locator('#auto-split-interval')).toBeVisible();
-  await expect(threshold).toHaveValue('75');
+  await expect(spacing).toBeVisible();
+  await expect(spacing).toHaveValue('75');
   await worker.evaluate(() => globalThis.finishSizeSetting());
-  await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('duration');
-  await expect(timeSplit).toHaveValue('duration');
+  await expect.poll(async () => (await readSettings()).autoSplitMode).toBe('interval');
+  await expect(timeSplit).toHaveValue('interval');
   expect(await splitLayout()).toEqual(initialSplitLayout);
 
   await choose('auto-split-kind', 'size');
   const maxMegabytes = popup.getByRole('spinbutton', { name: '파일당 최대 용량' });
   await expect(maxMegabytes).toHaveValue('40');
-  await expect(threshold).toBeHidden();
+  await expect(popup.locator('#auto-split-threshold')).toBeHidden();
   expect(await splitLayout()).toEqual(initialSplitLayout);
   await popup.getByRole('button', { name: '파일당 최대 용량 줄이기' }).click();
   await expect.poll(async () => (await readSettings()).autoSplitMaxMegabytes).toBe(39);
@@ -918,13 +1018,13 @@ test('popup settings persist and only the recording size toggle stays editable d
   await expect.poll(async () => (await readSettings()).autoSplitFormat).toBe('webm');
   await choose('auto-split-kind', 'duration');
   await expect(maxMegabytes).toBeHidden();
-  const interval = popup.getByRole('spinbutton', { name: '파일당 시간' });
-  const increaseInterval = popup.getByRole('button', { name: '파일당 시간 늘리기' });
-  await expect(interval).toHaveValue('30');
+  const interval = spacing;
+  const increaseInterval = increaseThreshold;
+  await expect(interval).toHaveValue('75');
   expect(await splitLayout()).toEqual(initialSplitLayout);
   await interval.fill('44');
   await interval.press('Tab');
-  await expect.poll(async () => (await readSettings()).autoSplitIntervalSeconds).toBe(44);
+  await expect.poll(async () => (await readSettings()).autoSplitAfterSeconds).toBe(44);
   await increaseInterval.click();
   await choose('auto-split', 'off');
   await expect(interval).toBeDisabled();
@@ -939,7 +1039,7 @@ test('popup settings persist and only the recording size toggle stays editable d
     allowMutedRecording: true, enableOriginalStreamRecording: true, enableStreamerFilename: true,
     enableFullRecordButton: false, enableFullScreenshotButton: true, autoFocusResult: false,
     enableAutoDownloadRecording: true, enableAutoDownloadSplit: true,
-    autoSplitMode: 'duration', autoSplitAfterSeconds: 75, autoSplitIntervalSeconds: 45, autoSplitFormat: 'webm', autoSplitMaxMegabytes: 39,
+    autoSplitMode: 'interval', autoSplitAfterSeconds: 45, autoSplitFormat: 'webm', autoSplitMaxMegabytes: 39,
   });
   await popup.setViewportSize({ width: 640, height: 600 });
   const frameGeometry = () => popup.evaluate(() => {
@@ -988,10 +1088,9 @@ test('popup settings persist and only the recording size toggle stays editable d
   await expect(popup.locator('#multi-region-count-input')).toHaveValue('3');
   await expect(popup.locator('input[name="recording-size-mode"][value="on"]')).toBeChecked();
   await expect(popup.locator('input[name="auto-focus-result-mode"][value="off"]')).toBeChecked();
-  await expect(popup.locator('#auto-split-threshold')).toHaveValue('75');
-  await expect(popup.locator('#auto-split-interval')).toHaveValue('45');
+  await expect(popup.locator('#auto-split-threshold')).toHaveValue('45');
   await popup.getByRole('tab', { name: '저장·분할' }).click();
-  await expect(popup.getByRole('combobox', { name: '시간 나누기' })).toHaveValue('duration');
+  await expect(popup.getByRole('combobox', { name: '시간 나누기' })).toHaveValue('interval');
   await expect(popup.getByRole('radiogroup', { name: '분할 저장 형식' }).getByRole('radio', { name: 'WebM' })).toBeChecked();
   await expect(popup.locator('#auto-split-max-megabytes')).toHaveValue('39');
 });
@@ -1154,6 +1253,7 @@ test('automatic download respects the result tab preference and does not repeat 
       || new URLSearchParams(location.search).get('testLegacyResult') !== '1') return;
     const save = chrome.downloads.download.bind(chrome.downloads);
     chrome.downloads.download = async options => {
+      window.previewBeforeDownload = document.getElementById('preview-video').hasAttribute('src');
       await new Promise(resolve => { window.releaseAutomaticDownload = resolve; });
       return save(options);
     };
@@ -1213,7 +1313,8 @@ test('automatic download respects the result tab preference and does not repeat 
     if (scenario.autoFocusResult) {
       expect(new URL(result.url()).searchParams.has('keepOpen')).toBe(false);
       await expect.poll(() => result.evaluate(() => Boolean(window.releaseAutomaticDownload))).toBe(true);
-      if (scenario.autoFocusResult) await expect(result.locator('#preview-video')).toBeVisible();
+      expect(await result.evaluate(() => window.previewBeforeDownload)).toBe(false);
+      await expect(result.locator('#preview-video')).toBeVisible();
       await expect(result.locator('#result-loading-message')).toHaveText('녹화 파일을 다운로드하는 중입니다.');
       await expect(result.locator('#split-button')).toBeDisabled();
       expect(await downloads()).toHaveLength(index);
@@ -1253,6 +1354,13 @@ for (const stallMetadata of [false, true]) test(
   await prepareVideo(page, stallMetadata ? 320 : 640, stallMetadata ? 568 : 360);
   await context.addInitScript(stallMetadata => {
     if (location.protocol !== 'chrome-extension:' || location.pathname !== '/result/result.html') return;
+    document.addEventListener('readystatechange', () => {
+      if (document.readyState !== 'interactive') return;
+      window.initialResultControls = {
+        locked: document.body.inert,
+        downloadDisabled: document.getElementById('download-current-button').disabled,
+      };
+    });
     if (stallMetadata) {
       addEventListener('loadedmetadata', event => {
         if (event.target.id === 'preview-video') event.stopImmediatePropagation();
@@ -1276,6 +1384,8 @@ for (const stallMetadata of [false, true]) test(
   await page.keyboard.press('e');
   const result = await opened;
   await expect.poll(() => result.evaluate(() => Boolean(window.releaseEditPreparation))).toBe(true);
+  expect(await result.evaluate(() => window.initialResultControls)).toEqual({ locked: true, downloadDisabled: true });
+  await expect(result.locator('body')).not.toHaveAttribute('inert');
   await expect(result.locator('#title')).toHaveText('녹화 결과');
   const preview = result.locator('.preview-frame');
   const loading = preview.locator('#result-loading');

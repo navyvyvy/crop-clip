@@ -46,14 +46,14 @@ MP4에서는 잘라낸 native VideoFrame 대신 캔버스로 영역 픽셀을 �
 
 ### 시작 지연 측정
 
-먼저 기존 recording-profile.spec.mjs를 실행해 테스트 영상 캐시를 생성한다. 이후 새 브라우저로 진단 검사를 실행한다.
+먼저 recording-profile.spec.mjs로 30초짜리 1080p 영상을 캐시한다. 이후 새 브라우저에서 같은 영상을 반복 재생 없이 측정한다. 짧은 영상은 처음으로 돌아갈 때 녹화하지 않아도 지연이 생길 수 있다. 별도 영상을 쓰려면 `CROPCLIP_STARTUP_SOURCE`에 경로를 지정한다. 세 번의 측정이 끝나기 전에 재생이 종료되면 더 긴 영상이 필요하다.
 
 ```powershell
 $env:CROPCLIP_PROFILE_REPORT = 'node_modules/.cache/startup-source-profile.json'
 npx playwright test recording-profile.spec.mjs
 Remove-Item Env:CROPCLIP_PROFILE_REPORT
 $env:CROPCLIP_STARTUP_REPORT = 'node_modules/.cache/startup-report.json'
-npx playwright test recording-startup.spec.mjs
+npx playwright test recording-startup.spec.mjs -g "first recording frame timing"
 ```
 
 현재 진단은 명시적으로 실행할 때 첫 시작의 100ms 이상 공백을 실패로 보고한다. 일반 브라우저 검사에서는 건너뛴다. 녹화 형식과 원본 옵션을 바꿔 비교하는 방법은 [녹화 저장 검증 및 인계](recording-handoff.md#녹화-시작)에 있다.

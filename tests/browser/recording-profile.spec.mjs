@@ -1,4 +1,4 @@
-import { test, expect, prepareVideo } from './fixtures.mjs';
+import { test, expect, prepareVideo, PROFILE_SOURCE_PATH, PROFILE_SOURCE_SECONDS } from './fixtures.mjs';
 import fs from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
@@ -16,23 +16,23 @@ test('recording resource and performance profile', async ({ extension }, testInf
   expect(Number.isFinite(recordingSeconds) && recordingSeconds >= 3).toBe(true);
   test.setTimeout(Math.max(240_000, cycles * (cancelMode ? 6000 : recordingSeconds * 1000 + 20000)));
   const { context, worker, page } = extension;
-  const sourcePath = path.resolve('node_modules/.cache/cropclip-profile-source.webm');
+  const sourcePath = PROFILE_SOURCE_PATH;
   let source;
   try { source = await fs.readFile(sourcePath); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (!source) {
-    await prepareVideo(page, 1920, 1080);
+    await prepareVideo(page, 1920, 1080, PROFILE_SOURCE_SECONDS * 1000);
     source = Buffer.from(await page.evaluate(async () => Array.from(new Uint8Array(await (await fetch(document.querySelector('video').src)).arrayBuffer()))));
     await fs.mkdir(path.dirname(sourcePath), { recursive: true });
     await fs.writeFile(sourcePath, source);
   } else {
     await page.getByRole('button', { name: 'Native', exact: true }).click();
-    await page.evaluate(async bytes => {
+    await page.evaluate(async encoded => {
       await VideoEncoder.isConfigSupported({ codec: 'vp8', width: 1920, height: 1080, hardwareAcceleration: 'prefer-hardware' });
       const video = document.querySelector('video');
-      video.src = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'video/webm' }));
+      video.src = URL.createObjectURL(new Blob([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], { type: 'video/webm' }));
       video.loop = true;
       await video.play();
-    }, Array.from(source));
+    }, source.toString('base64'));
   }
   await page.waitForTimeout(3000); // Warm the same decoded source before measuring either version.
   const tabId = await worker.evaluate(async () => (await chrome.tabs.query({ url: 'https://chzzk.naver.com/extension-test' }))[0].id);

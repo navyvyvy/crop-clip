@@ -1,7 +1,6 @@
 import {
   DEFAULT_RECORDING_STATE,
   DEFAULT_AUTO_SPLIT_AFTER_SECONDS,
-  DEFAULT_AUTO_SPLIT_INTERVAL_SECONDS,
   DEFAULT_AUTO_SPLIT_MAX_MEGABYTES,
   DEFAULT_MULTI_REGION_COUNT,
   DEFAULT_SEEK_SECONDS,
@@ -66,13 +65,14 @@ function normalizeShortcutKeys(raw: Partial<ShortcutKeys> | undefined): Shortcut
 }
 
 export function normalizeAutoSplitMode(mode: unknown): AutoSplitMode {
-  if (mode === "duration" || mode === "size") return mode;
+  if (mode === "duration") return "interval";
+  if (mode === "interval" || mode === "size") return mode;
   return typeof mode === "string" && Object.hasOwn(SPLIT_COUNTS, mode)
     ? mode as keyof typeof SPLIT_COUNTS : DEFAULT_SETTINGS.autoSplitMode;
 }
 
 export function normalizeSettings(value: unknown): Settings {
-  const raw = value && typeof value === "object" && !Array.isArray(value) ? value as Partial<Settings> : {};
+  const raw = value && typeof value === "object" && !Array.isArray(value) ? value as Partial<Omit<Settings, "autoSplitMode">> & { autoSplitMode?: unknown; autoSplitIntervalSeconds?: number } : {};
   const outputFormat = raw?.outputFormat === RECORDING_FORMAT.webm || raw?.outputFormat === RECORDING_FORMAT.mp4 ? raw.outputFormat : DEFAULT_SETTINGS.outputFormat;
   const rawSettings = raw as Partial<Settings> & { customVideoBitsPerSecond?: number };
   const videoBitsPerSecond = coerceNumber(rawSettings.videoBitsPerSecond, coerceNumber(rawSettings.customVideoBitsPerSecond, DEFAULT_SETTINGS.videoBitsPerSecond));
@@ -97,8 +97,10 @@ export function normalizeSettings(value: unknown): Settings {
     enableAutoDownloadRecording: raw?.enableAutoDownloadRecording === true,
     enableAutoSplitRecording: raw?.enableAutoSplitRecording === true,
     autoSplitMode: normalizeAutoSplitMode(raw?.autoSplitMode),
-    autoSplitAfterSeconds: Math.max(1, Math.round(coerceNumber(raw?.autoSplitAfterSeconds, DEFAULT_AUTO_SPLIT_AFTER_SECONDS))),
-    autoSplitIntervalSeconds: Math.max(1, Math.round(coerceNumber(raw?.autoSplitIntervalSeconds, DEFAULT_AUTO_SPLIT_INTERVAL_SECONDS))),
+    autoSplitAfterSeconds: Math.max(1, Math.round(coerceNumber(
+      raw.autoSplitMode === "duration" ? raw.autoSplitIntervalSeconds ?? raw.autoSplitAfterSeconds : raw.autoSplitAfterSeconds,
+      DEFAULT_AUTO_SPLIT_AFTER_SECONDS,
+    ))),
     autoSplitMaxMegabytes: Math.max(1, Math.round(coerceNumber(raw?.autoSplitMaxMegabytes, DEFAULT_AUTO_SPLIT_MAX_MEGABYTES))),
     autoSplitFormat: raw?.autoSplitFormat === RECORDING_FORMAT.webm ? RECORDING_FORMAT.webm : DEFAULT_SETTINGS.autoSplitFormat,
     enableAutoDownloadSplit: raw?.enableAutoDownloadSplit === true,

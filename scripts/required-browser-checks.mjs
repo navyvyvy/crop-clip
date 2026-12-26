@@ -14,6 +14,8 @@ const requiredChecks = {
     "the browser action popup opens at full height",
     "shortcut tab supports navigation, changing keys and cancelling key entry",
     "missing and malformed settings recover in the popup and player",
+    "pasting a negative bitrate preserves the previous value after blur and reopening",
+    "60fps bitrate guidance follows the numeric input, range recovery and saved settings",
     "settings updates preserve an unfinished bitrate edit and other preferences",
     "rapid bitrate increases keep the latest value while storage catches up",
     "failed bitrate saves restore the value shown in the focused input",
@@ -74,6 +76,7 @@ const requiredChecks = {
   ],
   "split-start.spec.mjs": [
     "automatic splitting shares the result settings and downloads only the requested files",
+    "a 32 second interval keeps the last six seconds of a 70 second recording",
     "screen recording fallback keeps its notice distinct from an automatic split timeout",
     "original MP4 playback cap preserves the start and media bytes",
     "original recording time limit is optional and long results remain playable",

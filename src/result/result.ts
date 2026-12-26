@@ -155,6 +155,7 @@ interface SplitSegment {
 }
 const RESULT_LOAD_MAX_ATTEMPTS = 120;
 const RESULT_LOAD_RETRY_MS = 500;
+const DOWNLOAD_FILENAME_TIMEOUT_MS = 1_000;
 const SEEK_METADATA_VERSION = 1;
 const STARTUP_MIN_PLAYABLE_SECONDS = 0.5;
 const DISK_OUTPUT_MIN_BYTES = 64 * 1024 * 1024;
@@ -1210,7 +1211,7 @@ async function renderTimelineThumbnails(part: LoadedPart | undefined): Promise<v
   }
 }
 
-async function readSplitSourceDuration(part: LoadedPart, fallbackDuration = getRecordingDurationFallback()): Promise<number> {
+async function readSplitSourceDuration(part: LoadedPart, fallbackDuration = getRecordingDurationFallback(), signal = resultLifetime.signal): Promise<number> {
   if (backgroundResult) {
     try {
       return await withFfmpegInput(part, async (ffmpeg, inputName) => {
@@ -1228,11 +1229,11 @@ async function readSplitSourceDuration(part: LoadedPart, fallbackDuration = getR
   const video = elements.previewVideo;
   if (part === getSelectedSourcePart() && video.hasAttribute("src")) {
     if (!video.error && video.readyState < HTMLMediaElement.HAVE_METADATA) {
-      await waitForMediaEvent(video, "loadedmetadata", resultLifetime.signal);
+      await waitForMediaEvent(video, "loadedmetadata", signal);
     }
     if (Number.isFinite(video.duration) && video.duration > 0) return video.duration;
   }
-  const loaded = await loadVideoForPart(part, fallbackDuration, resultLifetime.signal);
+  const loaded = await loadVideoForPart(part, fallbackDuration, signal, "metadata");
   releaseVideoSource(loaded.video, loaded.url, loaded.revoke);
   return loaded.duration;
 }
@@ -1685,12 +1686,12 @@ async function downloadSplitFiles(): Promise<void> {
   await downloadSourcesAndConfirm(splitSegments.map(segment => ({ source: segment.blob, filename: segment.filename })), true);
 }
 
-function getAutomaticSplitOptions(settings: Settings, duration: number): SplitOptions {
+function getAutomaticSplitOptions(settings: Settings, duration: number): SplitOptions & { count?: number } {
   const { autoSplitMode, autoSplitFormat: format } = settings;
   if (autoSplitMode === "size") return { mode: "size", value: settings.autoSplitMaxMegabytes, format };
-  const value = autoSplitMode === "duration" ? settings.autoSplitIntervalSeconds
-    : getSplitIntervalForCount(duration, SPLIT_COUNTS[autoSplitMode]);
-  return { mode: "duration", value, format };
+  if (autoSplitMode === "interval") return { mode: "duration", value: settings.autoSplitAfterSeconds, format };
+  const count = SPLIT_COUNTS[autoSplitMode];
+  return { mode: "duration", value: getSplitIntervalForCount(duration, count), count, format };
 }
 
 async function tryAutomaticSplit(settings: Settings | undefined): Promise<boolean> {
@@ -1702,21 +1703,17 @@ async function tryAutomaticSplit(settings: Settings | undefined): Promise<boolea
     resultLifetime.signal.throwIfAborted();
     throw new ResultError("영상 길이를 확인하지 못해 자동 분할을 완료하지 못했습니다. 녹화 파일은 다운로드할 수 있습니다.", { cause: error });
   });
-  if (duration <= 0 || (!splitBySize && duration <= settings.autoSplitAfterSeconds)) return false;
+  if (duration <= 0) return false;
   const options = getAutomaticSplitOptions(settings, duration);
-  if (options.mode === "duration") {
-    const expected = settings.autoSplitMode === "duration" || settings.autoSplitMode === "size"
-      ? 2 : SPLIT_COUNTS[settings.autoSplitMode];
-    if (getExpectedSplitCount(duration, options.value) < expected) return false;
-  }
+  if (options.mode === "duration" && getExpectedSplitCount(duration, options.value) < (options.count ?? 2)) return false;
 
   elements.resultLoadingMessage.textContent = "녹화 파일을 자동으로 나누는 중입니다.";
   setPreparingProgress("녹화 파일을 자동으로 나누는 중입니다.");
   await splitRecordingPart(part, duration, options);
-  if (showResult) renderSplitDownloads();
+  if (showResult && !autoDownloadRecording) renderSplitDownloads();
   if (autoDownloadRecording || settings.enableAutoDownloadSplit) {
     elements.resultLoadingMessage.textContent = "나눈 파일을 다운로드하는 중입니다.";
-    await downloadSplitFiles();
+    await previewAfterDownloadRequest(downloadSplitFiles());
   }
   hideSplitProgress();
   return true;
@@ -1736,6 +1733,12 @@ async function notifyBackgroundFinished(status: "complete" | "failed"): Promise<
   backgroundStatus = status;
   // The worker also polls this document on its retry alarm.
   await sendBackgroundResult({ type: "BACKGROUND_RESULT", action: "finish", recordingId }).catch(() => {});
+}
+
+async function previewAfterDownloadRequest(download: Promise<void>): Promise<void> {
+  // The browser has received the request. Keep the result usable while it saves.
+  if (showResult && autoDownloadRecording && !resultLifetime.signal.aborted) renderParts();
+  await download;
 }
 
 async function boot(): Promise<void> {
@@ -1779,7 +1782,7 @@ async function boot(): Promise<void> {
     canQueueDownload = parts.length > 0 && parts.every(part => part.originalStreamStart === undefined);
     renderActions();
   }
-  elements.resultLoadingMessage.textContent = "미리보기를 준비하는 중입니다.";
+  elements.resultLoadingMessage.textContent = autoDownloadRecording ? "다운로드할 파일을 준비하는 중입니다." : "미리보기를 준비하는 중입니다.";
   let preparationStatus: string | undefined;
   try {
     preparationStatus = await prepareRecordedFiles(showResult);
@@ -1792,7 +1795,7 @@ async function boot(): Promise<void> {
   }
 
   for (const part of parts) part.filename = getRecordingFilename(part.filename);
-  if (showResult) renderParts();
+  if (showResult && !autoDownloadRecording) renderParts();
   if (autoDownloadRecording) {
     if (parts.some(part => part.originalStreamStart !== undefined)) {
       throw new ResultError("원본 조각을 정리하지 못했습니다. 결과창에서 녹화 데이터를 확인하세요.");
@@ -1810,14 +1813,18 @@ async function boot(): Promise<void> {
           part.filename = getRecordingFilename(part.filename, parts.length === 1 ? recordingDurationSeconds : 0);
           continue;
         }
-        const fallbackDuration = backgroundResult && parts.length === 1 ? recordingDurationSeconds : 0;
-        const duration = await readSplitSourceDuration(part, fallbackDuration).catch(() => fallbackDuration);
+        const fallbackDuration = parts.length === 1 ? recordingDurationSeconds : 0;
+        // A slow metadata read for the filename must not block saving the file.
+        const signal = showResult && fallbackDuration > 0
+          ? AbortSignal.any([resultLifetime.signal, AbortSignal.timeout(DOWNLOAD_FILENAME_TIMEOUT_MS)])
+          : resultLifetime.signal;
+        const duration = await readSplitSourceDuration(part, fallbackDuration, signal).catch(() => fallbackDuration);
         if (duration > 0) part.filename = getRecordingFilename(part.filename, duration);
       }
       resultLifetime.signal.throwIfAborted();
       fullDownloadNameLocked = true;
       elements.resultLoadingMessage.textContent = "녹화 파일을 다운로드하는 중입니다.";
-      await downloadSourcesAndConfirm(parts.map(getRecordingDownload));
+      await previewAfterDownloadRequest(downloadSourcesAndConfirm(parts.map(getRecordingDownload)));
     }
     if (backgroundResult) {
       await notifyBackgroundFinished("complete");
@@ -2313,6 +2320,8 @@ window.addEventListener("pageshow", () => {
 });
 
 setSplitBusy(true);
+// The HTML can paint before the module and its event listeners are ready.
+document.body.inert = false;
 void boot().catch(async (error: unknown) => {
   if (resultLifetime.signal.aborted) return;
   if (backgroundResult) {

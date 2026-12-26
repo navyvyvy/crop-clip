@@ -51,6 +51,10 @@ export const test = base.extend({
 
 export { expect };
 
+// Keep the first three recording starts clear of the player's loop boundary.
+export const PROFILE_SOURCE_SECONDS = 30;
+export const PROFILE_SOURCE_PATH = path.resolve(`node_modules/.cache/cropclip-profile-source-${PROFILE_SOURCE_SECONDS}s.webm`);
+
 export async function expectResultResourcesReleased(page, urlCount) {
   await expect.poll(() => page.workers().length, { message: 'conversion workers must terminate after each job' }).toBe(0);
   await expect(page.locator('video')).toHaveCount(1); // Only the visible preview remains.

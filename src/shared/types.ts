@@ -1,7 +1,7 @@
 export type RecordingFormat = "webm" | "mp4";
 export type RecordingCodec = "auto" | "hevc";
 export const SPLIT_COUNTS = { half: 2, thirds: 3, quarters: 4 } as const;
-export type AutoSplitMode = keyof typeof SPLIT_COUNTS | "duration" | "size";
+export type AutoSplitMode = keyof typeof SPLIT_COUNTS | "interval" | "size";
 type RecordingStatus = "idle" | "recording" | "completed" | "error";
 type RecordingMode = "region" | "full";
 export type ShortcutAction = "selectRegion" | "clearRegion" | "clearAllRegions" | "regionRecord" | "cancelRecording" | "regionScreenshot" | "fullRecord" | "fullScreenshot";
@@ -58,7 +58,6 @@ export interface Settings {
   enableAutoSplitRecording: boolean;
   autoSplitMode: AutoSplitMode;
   autoSplitAfterSeconds: number;
-  autoSplitIntervalSeconds: number;
   autoSplitMaxMegabytes: number;
   autoSplitFormat: RecordingFormat;
   enableAutoDownloadSplit: boolean;
@@ -167,7 +166,6 @@ export const MIN_SEEK_SECONDS = 1;
 export const MAX_SEEK_SECONDS = 60;
 export const DEFAULT_SEEK_SECONDS = 5;
 export const DEFAULT_AUTO_SPLIT_AFTER_SECONDS = 35;
-export const DEFAULT_AUTO_SPLIT_INTERVAL_SECONDS = 30;
 export const DEFAULT_AUTO_SPLIT_MAX_MEGABYTES = 40;
 export const DEFAULT_SHORTCUT_KEYS: ShortcutKeys = {
   selectRegion: "a",
@@ -199,9 +197,8 @@ export const DEFAULT_SETTINGS: Settings = {
   autoFocusResult: true,
   enableAutoDownloadRecording: false,
   enableAutoSplitRecording: false,
-  autoSplitMode: "half",
+  autoSplitMode: "interval",
   autoSplitAfterSeconds: DEFAULT_AUTO_SPLIT_AFTER_SECONDS,
-  autoSplitIntervalSeconds: DEFAULT_AUTO_SPLIT_INTERVAL_SECONDS,
   autoSplitMaxMegabytes: DEFAULT_AUTO_SPLIT_MAX_MEGABYTES,
   autoSplitFormat: RECORDING_FORMAT.mp4,
   enableAutoDownloadSplit: false,

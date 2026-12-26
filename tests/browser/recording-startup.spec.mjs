@@ -1,4 +1,4 @@
-import { test, expect, prepareVideo, decodeDownloads, interceptDownloads } from './fixtures.mjs';
+import { test, expect, prepareVideo, PROFILE_SOURCE_PATH, decodeDownloads, interceptDownloads } from './fixtures.mjs';
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
@@ -846,7 +846,7 @@ startupTimingTest('first recording frame timing', async ({ extension }) => {
   const button = page.locator(regionMode ? '.crop-clip-border .record-region' : '#crop-clip-chzzk-record-button');
   // Generate this source with recording-profile.spec.mjs first; encoding it in this
   // browser would warm the encoder and invalidate the first-start measurement.
-  const sourcePath = process.env.CROPCLIP_STARTUP_SOURCE || 'node_modules/.cache/cropclip-profile-source.webm';
+  const sourcePath = process.env.CROPCLIP_STARTUP_SOURCE || PROFILE_SOURCE_PATH;
   const source = await fs.readFile(sourcePath);
   const captureMode = process.env.CROPCLIP_STARTUP_CAPTURE || 'default';
   if (captureMode !== 'default') await worker.evaluate(async mode => {
@@ -866,7 +866,7 @@ startupTimingTest('first recording frame timing', async ({ extension }) => {
     const video = document.querySelector('video');
     const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
     video.src = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
-    video.loop = true;
+    video.loop = false;
     await video.play();
     const frames = window.__startupFrames = [];
     const tick = (now, { mediaTime }) => {
@@ -884,6 +884,8 @@ startupTimingTest('first recording frame timing', async ({ extension }) => {
     await expect(button).toHaveAttribute('aria-busy', 'false', { timeout: 20_000 });
     await expect(button).toHaveAttribute('data-recording', '');
     await page.waitForTimeout(2000); // Include encoder startup and the first checkpoint.
+    expect(await page.locator('video').evaluate(video => video.ended),
+      'The sample ended during startup timing. Use a longer CROPCLIP_STARTUP_SOURCE.').toBe(false);
     const timing = await readRecordingStartup(worker, page.url());
     const recording = timing.starts[cycle];
     const startup = await page.evaluate(start => {

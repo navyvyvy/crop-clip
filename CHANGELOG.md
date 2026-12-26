@@ -1,6 +1,14 @@
 # 이전 변경 내역
 
 <details>
+<summary><strong>v0.4.5</strong></summary>
+
+- 자동 다운로드 대기창을 닫으면 다시 열리지 않도록 수정
+- 대용량 파일 준비 중 닫은 결과창은 백그라운드가 다시 시작돼도 다시 열리지 않도록 수정
+
+</details>
+
+<details>
 <summary><strong>v0.4.4</strong></summary>
 
 - 녹화를 시작한 탭에서만 취소 단축키가 동작하도록 수정

@@ -152,13 +152,13 @@ export async function hydratePart(part: RecordingPartRecord): Promise<LoadedPart
   return hydrated;
 }
 
-export async function loadVideoForPart(part: LoadedPart, fallbackDuration = 0, signal?: AbortSignal): Promise<{ video: HTMLVideoElement; url: string; revoke: boolean; duration: number }> {
+export async function loadVideoForPart(part: LoadedPart, fallbackDuration = 0, signal?: AbortSignal, preload: "auto" | "metadata" = "auto"): Promise<{ video: HTMLVideoElement; url: string; revoke: boolean; duration: number }> {
   signal?.throwIfAborted();
   const { url, revoke } = createObjectUrlSource(getPartSource(part));
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
-  video.preload = "auto";
+  video.preload = preload;
   video.src = url;
   video.style.position = "fixed";
   video.style.left = "-9999px";
