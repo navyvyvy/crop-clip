@@ -6,28 +6,54 @@ import { createRecordingTimeline, US_PER_SECOND } from "./recording_timeline.js"
 
 const FRAME_DURATION_US = Math.round(US_PER_SECOND / STANDARD_RECORDING_FRAME_RATE);
 
-type CapturedPicture = { frame: VideoFrame; timestamp: number };
-type SourceTracks = { video: ReadableStream<VideoFrame> | "frames"; audio?: ReadableStream<AudioData> };
+type Picture = { frame: VideoFrame; timestamp: number; direct: boolean };
+type CapturedPicture = Picture & { snapshot?: Promise<VideoFrame> };
+type SourceTracks = { video: ReadableStream<VideoFrame> | "frames" };
 type WorkerCommand = { type: "prepare"; width: number; height: number; format: "webm" | "mp4"; bitrate: number; hasAudio: boolean }
   | { type: "start"; captureStartedAt: number; audioDelayUs?: number; tracks: SourceTracks }
-  | ({ type: "frame" } & CapturedPicture)
+  | ({ type: "frame"; detach: boolean } & Picture)
   | { type: "pause" }
   | { type: "resume"; at: number; elapsedMs: number; videoClockUs?: number }
-  | { type: "stop-audio" }
-  | { type: "stop" };
+  | { type: "audio"; data: AudioData }
+  | { type: "stop" }
+  | { type: "discard" };
 
 let videoEncoder: VideoEncoder;
 let recording: Output;
 let audioSource: AudioSampleSource | undefined;
 let videoReader: ReadableStreamDefaultReader<VideoFrame> | ReadableStreamDefaultReader<CapturedPicture> | undefined;
 let pictures: ReadableStreamDefaultController<CapturedPicture> | undefined;
-let audioReader: ReadableStreamDefaultReader<AudioData> | undefined;
+let audioDelayUs = 0;
+let audioWrites = Promise.resolve();
+const ownedAudio = new Set<AudioSample>();
 let capture = Promise.resolve();
 let packets = Promise.resolve();
 let descriptor: VideoDecoderConfig | undefined;
 let ready = false;
 let started = false;
 let stopping = false;
+let discarded = false;
+// Includes unread transfers, detached snapshots and the frame waiting for
+// encoder capacity. Cancelling a ReadableStream does not close its values.
+const ownedFrames = new Set<VideoFrame>();
+
+function releaseFrame(frame: VideoFrame): void {
+  ownedFrames.delete(frame);
+  frame.close();
+}
+
+function discard(): void {
+  discarded = stopping = true;
+  ready = false;
+  for (const frame of ownedFrames) frame.close();
+  ownedFrames.clear();
+  void videoReader?.cancel().catch(() => {});
+  for (const sample of ownedAudio) sample.close();
+  ownedAudio.clear();
+  if (videoEncoder.state !== "closed") videoEncoder.close();
+  postMessage({ type: "discarded" });
+}
+
 let lastKeyFrame = -US_PER_SECOND;
 let timeline: ReturnType<typeof createRecordingTimeline>;
 let mimeType = "";
@@ -109,16 +135,51 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
 }
 
 async function encodeFrame(frame: VideoFrame): Promise<void> {
+  ownedFrames.add(frame);
   try {
-    while (videoEncoder.encodeQueueSize >= 4) {
+    if (discarded) return;
+    while (videoEncoder.encodeQueueSize >= (pictures ? 2 : 4)) {
       await new Promise<void>(resolve => videoEncoder.addEventListener("dequeue", () => resolve(), { once: true }));
     }
+    if (discarded) return;
     const keyFrame = frame.timestamp - lastKeyFrame >= US_PER_SECOND;
     if (keyFrame) lastKeyFrame = frame.timestamp;
     videoEncoder.encode(frame, { keyFrame });
   } finally {
-    frame.close();
+    releaseFrame(frame);
   }
+}
+
+async function copyPixels(frame: VideoFrame, timestamp: number, duration: number, spare?: Uint8Array<ArrayBuffer>) {
+  const format = frame.format ?? "RGBA";
+  const options = frame.format ? {} : { format };
+  const size = frame.allocationSize(options);
+  const bytes = spare?.byteLength === size ? spare : new Uint8Array(size);
+  const rect = frame.visibleRect;
+  if (!rect) throw new Error("녹화 프레임의 크기를 읽지 못했습니다.");
+  const colorSpace = frame.colorSpace.toJSON();
+  const layout = await frame.copyTo(bytes, options);
+  return { bytes, init: { format, layout, timestamp,
+    codedWidth: rect.width, codedHeight: rect.height, duration, colorSpace } };
+}
+
+// Start the readback on arrival, not when the encoder reaches this picture.
+// Only compact decoder frames use this path. A failed readback still leaves
+// the original available to the encoder, with its surface charged until then.
+async function detachSurface(frame: VideoFrame, timestamp: number): Promise<VideoFrame> {
+  let snapshot: VideoFrame;
+  try {
+    const { bytes, init } = await copyPixels(frame, timestamp, FRAME_DURATION_US);
+    if (discarded) return frame;
+    const options = { ...init, transfer: [bytes.buffer] };
+    snapshot = new VideoFrame(bytes, options);
+  } catch {
+    return frame;
+  }
+  ownedFrames.add(snapshot);
+  releaseFrame(frame);
+  postMessage({ type: "surface-released" });
+  return snapshot;
 }
 
 async function encodeVideo(): Promise<void> {
@@ -128,37 +189,38 @@ async function encodeVideo(): Promise<void> {
   while (true) {
     const { value, done } = await videoReader.read();
     if (done) break;
-    const frame = value instanceof VideoFrame ? value : value.frame;
-    if (stopping && !pictures) { frame.close(); break; }
-    const timestamp = value instanceof VideoFrame ? timeline.video(value.timestamp) : value.timestamp;
-    if (pictures) postMessage({ type: "frame-read" });
-    if (timestamp === undefined) { frame.close(); continue; }
-    // Transferred pictures are already owned by the worker. Reading the
-    // canvas back into JS here can block the audio reader for the whole opening.
-    if (pictures || frame.format === "NV12" || frame.format === "I420") {
+    if (!(value instanceof VideoFrame)) {
+      const frame = value.snapshot ? await value.snapshot : value.frame;
+      if (discarded) return;
+      const detached = frame !== value.frame;
       try {
-        await writing;
-        await encodeFrame(new VideoFrame(frame, { timestamp, duration: FRAME_DURATION_US }));
+        await encodeFrame(detached ? frame : new VideoFrame(frame, { timestamp: value.timestamp, duration: FRAME_DURATION_US }));
       } finally {
-        frame.close();
+        if (!detached) releaseFrame(frame);
+        postMessage({ type: "frame-read", direct: value.direct, detached });
       }
       continue;
     }
-    const format = frame.format ?? "RGBA";
-    const options = frame.format ? {} : { format };
-    const size = frame.allocationSize(options);
-    const spare = copyBuffers.pop();
-    const bytes = spare?.byteLength === size ? spare : new Uint8Array(size);
-    const rect = frame.visibleRect;
-    if (!rect) { frame.close(); throw new Error("녹화 프레임의 크기를 읽지 못했습니다."); }
-    const duration = frame.duration ?? FRAME_DURATION_US;
-    const colorSpace = frame.colorSpace.toJSON();
-    const copied = frame.copyTo(bytes, options).then(layout => ({ format, layout, timestamp,
-      codedWidth: rect.width, codedHeight: rect.height, duration, colorSpace,
-    })).finally(() => frame.close());
+    const frame = value;
+    if (stopping && !pictures) { frame.close(); break; }
+    const timestamp = timeline.video(value.timestamp);
+    if (timestamp === undefined) { frame.close(); continue; }
+    ownedFrames.add(frame);
+    if (frame.format === "NV12" || frame.format === "I420") {
+      try {
+        await writing;
+        if (discarded) return;
+        await encodeFrame(new VideoFrame(frame, { timestamp, duration: FRAME_DURATION_US }));
+      } finally {
+        releaseFrame(frame);
+      }
+      continue;
+    }
+    const copied = copyPixels(frame, timestamp, frame.duration ?? FRAME_DURATION_US, copyBuffers.pop()).finally(() => releaseFrame(frame));
     void copied.catch(() => {});
     writing = writing.then(async () => {
-      const init = await copied;
+      const { bytes, init } = await copied;
+      if (discarded) return;
       const frame = new VideoFrame(bytes, init);
       copyBuffers.push(bytes);
       await encodeFrame(frame);
@@ -170,23 +232,35 @@ async function encodeVideo(): Promise<void> {
   await writing;
 }
 
-async function encodeAudio(audioDelayUs = 0): Promise<void> {
-  if (!audioReader || !audioSource) return;
-  while (!stopping) {
-    const { value: data, done } = await audioReader.read();
-    if (done) break;
-    const sample = new AudioSample(data);
+function enqueueAudio(data: AudioData): void {
+  // Stamp on receipt, before a slow write can cross a pause or a loop.
+  const source = audioSource;
+  const timestamp = !stopping && source ? timeline.audio(data.timestamp, data.duration) : undefined;
+  if (!source || timestamp === undefined) {
+    data.close();
+    postMessage({ type: "audio-read" });
+    return;
+  }
+  let sample: AudioSample;
+  try {
+    sample = new AudioSample(data);
+  } catch (error) {
+    data.close();
+    reportError(error);
+    return;
+  }
+  ownedAudio.add(sample);
+  audioWrites = audioWrites.then(async () => {
+    if (discarded) return;
     try {
-      if (stopping) break;
-      const timestamp = timeline.audio(data.timestamp, data.duration);
-      if (timestamp === undefined) continue;
       // Device latency changes the output only, never the next segment's clock.
       sample.setTimestamp((timestamp + audioDelayUs) / US_PER_SECOND);
-      await audioSource.add(sample);
+      await source.add(sample);
     } finally {
-      sample.close();
+      if (ownedAudio.delete(sample)) sample.close();
+      postMessage({ type: "audio-read" });
     }
-  }
+  }).catch(reportError);
 }
 
 async function stop(): Promise<void> {
@@ -195,8 +269,9 @@ async function stop(): Promise<void> {
   // Frame messages and stop share the same FIFO. Closing drains submitted
   // pictures, while cancelling a reader would discard the encoder backlog.
   pictures?.close();
-  await Promise.all([pictures ? undefined : videoReader?.cancel(), audioReader?.cancel()]);
-  await capture;
+  if (!pictures) await videoReader?.cancel();
+  await Promise.all([capture, audioWrites]);
+  if (discarded) return;
   await videoEncoder.flush();
   videoEncoder.close();
   await packets;
@@ -213,11 +288,14 @@ addEventListener("message", (event: MessageEvent<WorkerCommand>) => {
     const timestamp = timeline.video(command.timestamp);
     if (stopping || !pictures || timestamp === undefined) {
       command.frame.close();
-      postMessage({ type: "frame-read" });
+      postMessage({ type: "frame-read", direct: command.direct, detached: false });
     } else {
-      pictures.enqueue({ frame: command.frame, timestamp });
+      ownedFrames.add(command.frame);
+      const snapshot = command.detach ? detachSurface(command.frame, timestamp) : undefined;
+      pictures.enqueue({ frame: command.frame, timestamp, direct: command.direct, snapshot });
     }
-  } else if (command.type === "stop-audio") void audioReader?.cancel().catch(reportError);
+  } else if (command.type === "discard") discard();
+  else if (command.type === "audio") enqueueAudio(command.data);
   else if (command.type === "stop") void stop().catch(reportError);
   else if (command.type === "pause") timeline.pause();
   else if (command.type === "resume") timeline.resume(command.at, command.elapsedMs, command.videoClockUs);
@@ -226,8 +304,8 @@ addEventListener("message", (event: MessageEvent<WorkerCommand>) => {
     videoReader = command.tracks.video === "frames"
       ? new ReadableStream<CapturedPicture>({ start(controller) { pictures = controller; } }).getReader()
       : command.tracks.video.getReader();
-    audioReader = command.tracks.audio?.getReader();
-    capture = Promise.all([encodeVideo(), encodeAudio(command.audioDelayUs)]).then(() => {});
+    audioDelayUs = command.audioDelayUs ?? 0;
+    capture = encodeVideo();
     void capture.catch(reportError);
   }
 });

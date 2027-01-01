@@ -6,6 +6,11 @@ type FrameTrackConstructor = new (options: { kind: "video" }) => FrameTrack;
 
 // Allow three more pictures while the first canvas write initializes.
 const MAX_OPENING_WRITES = 4;
+const MAX_DECODER_SURFACES = 3;
+
+// One NV12/I420 picture uses 1.5 bytes/pixel, a canvas snapshot typically
+// uses four. Budget two compact pictures per canvas slot, leaving headroom.
+const CANVAS_COST = 2;
 
 type Snapshot = { frame: VideoFrame; timestamp: number; direct: boolean };
 
@@ -15,16 +20,23 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
   const limit = Math.ceil(windowMs / frameIntervalMs);
   const clock = createPictureClock();
   const opening: Snapshot[] = [];
-  const inFlight: boolean[] = [];
+  const capacity = limit * CANVAS_COST;
+  let pendingCost = 0;
   let started = false;
   let directCount = 0;
   let latest: { mediaUs: number; timestamp: number } | undefined;
   let cancelDrain: (() => void) | undefined;
 
+  function canForward() {
+    return directCount < (started ? MAX_DECODER_SURFACES : 1);
+  }
+
   function send({ frame, timestamp, direct }: Snapshot): void {
     try {
-      worker.postMessage({ type: "frame", frame, timestamp }, [frame]);
-      inFlight.push(direct);
+      // A decoder surface must not sit behind a backlog of canvas pictures.
+      // The worker can detach it on receipt while preserving the encode order.
+      worker.postMessage({ type: "frame", frame, timestamp, direct, detach: direct && pendingCost > 0 }, [frame]);
+      pendingCost += direct ? 1 : CANVAS_COST;
     } catch (error) {
       frame.close();
       throw error;
@@ -32,10 +44,23 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
   }
 
   return {
-    get full() { return inFlight.length >= limit; },
-    // Pin only a few player surfaces. Canvas snapshots waiting for the encoder
-    // must not prevent direct delivery when the decoder has room again.
-    get canForward() { return directCount < 3; },
+    get full() { return pendingCost + CANVAS_COST > capacity; },
+    get canForward() { return canForward(); },
+    // Spread the remaining slots over time instead of leaving one long hole
+    // when an overloaded worker stops accepting new pictures. Never rebase PTS.
+    shouldSample(mediaUs: number, direct: boolean) {
+      if (!latest || mediaUs <= latest.mediaUs) return true;
+      // A slow start can otherwise fill the queue before the first read.
+      // Reserve a few slots for the handoff without thinning a normal start.
+      // A compact frame still needs a full encode. Waiting until the final
+      // 12 slots can exhaust all 60 pictures during a sustained encoder stall.
+      const remaining = started ? (capacity - pendingCost) / capacity : (limit - opening.length) / limit;
+      const reserve = started ? (direct ? 0.5 : 0.4) : 0.2;
+      if (remaining > reserve) return true;
+      const stride = started && remaining <= reserve / 2 ? 3 : 2;
+      const interval = frameIntervalMs * US_PER_MS;
+      return mediaUs - latest.mediaUs >= (stride - 0.25) * interval;
+    },
     write(frame: VideoFrame, direct: boolean, mediaUs?: number) {
       const item = { frame, timestamp: clock.timestamp(frame.timestamp, mediaUs), direct };
       latest = mediaUs === undefined ? undefined : { mediaUs, timestamp: item.timestamp };
@@ -59,7 +84,11 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
       started = true;
       while (opening.length) send(opening.shift()!);
     },
-    received() { if (inFlight.shift()) directCount--; },
+    released() { directCount--; },
+    received(direct: boolean, detached: boolean) {
+      pendingCost -= direct ? 1 : CANVAS_COST;
+      if (direct && !detached) directCount--;
+    },
     // currentTime can reach the stop position before the corresponding
     // decoded picture is presented. Only drain that same source up to stop.
     drain(player: HTMLVideoElement, finish: () => void): boolean {
@@ -89,7 +118,7 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
             frame.close();
             return done();
           }
-          if (time - last >= intervalUs / 2 && directCount < 3 && inFlight.length < limit) {
+          if (time - last >= intervalUs / 2 && canForward() && pendingCost < capacity) {
             send({ frame, timestamp: timestamp + time - mediaUs, direct: true });
             directCount++;
             last = time;
@@ -184,6 +213,7 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
         start: input.start,
         windowMs,
         received: input.received,
+        released: input.released,
         drain(finish: () => void) {
           return !!(source && fullPicture && advancingSource && input.drain(source, finish));
         },
@@ -235,7 +265,10 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
         if (opening && now - lastWriteAt < openingIntervalMs
           && (sourceTimestamp === undefined || lastSourceTimestamp === undefined
             || Math.abs(sourceTimestamp - lastSourceTimestamp) < openingIntervalMs * US_PER_MS)) return false;
-        if ((mode === "direct" || (opening && queue && fullSource)) && (!queue || queue.canForward) && original && canForwardFrame(original, source)) {
+        const direct = (mode === "direct" || (opening && queue && fullSource))
+          && (!queue || queue.canForward) && original && canForwardFrame(original, source);
+        if (queue && fullSource && sourceTimestamp !== undefined && !queue.shouldSample(sourceTimestamp, !!direct)) return false;
+        if (direct && original) {
           try {
             outputFrame = new VideoFrame(original, { timestamp });
           } catch {

@@ -38,7 +38,7 @@ function visit(node) {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "attachBorderControls") borderControlsSource = node.getText(file);
   if (ts.isFunctionDeclaration(node) && ["startDirectRecording", "startScreenRecording", "syncStartedRecording", "createRecordingSession", "prepareDirectRecordingEncoder", "requiresHardwareDiscovery", "checkDirectRecordingEncoder", "ignoreRecordingRejection", "releaseDirectRecordingCapture", "stopRecordingStream", "cancelDirectRecordingSession", "abortDirectRecordingSession", "requestDirectPartStop", "releaseDirectRecordingRecorder", "cleanupDirectRecordingSession"].includes(node.name?.text)) startupFunctions.push(node.getText(file));
   if (ts.isVariableDeclaration(node) && node.name.getText(file) === "drawFrame") drawFrameSource = node.initializer.getText(file);
-  if (ts.isFunctionDeclaration(node) && ["getVideoStream", "handleDetachedPlayer", "stopDirectRecordingForUnload", "stopDirectRecordingAfterSourceChange", "stopRegionLayoutWatch", "stopRecordingStream", "releaseDirectRecordingCapture", "releaseDirectRecordingRecorder", "cleanupDirectRecordingSession", "startDirectPart", "finalizeDirectRecording", "recordingMetadata", "cancelDirectRecordingSession", "abortDirectRecordingSession", "failDirectRecordingSession", "finishDirectRecording", "requestDirectPartStop"].includes(node.name?.text)) {
+  if (ts.isFunctionDeclaration(node) && ["watchPlayerDetachment", "getVideoStream", "handleDetachedPlayer", "stopDirectRecordingForUnload", "stopDirectRecordingAfterSourceChange", "stopRegionLayoutWatch", "stopRecordingStream", "releaseDirectRecordingCapture", "releaseDirectRecordingRecorder", "cleanupDirectRecordingSession", "startDirectPart", "finalizeDirectRecording", "recordingMetadata", "cancelDirectRecordingSession", "abortDirectRecordingSession", "failDirectRecordingSession", "finishDirectRecording", "requestDirectPartStop"].includes(node.name?.text)) {
     functions.push(node.getText(file));
   }
   ts.forEachChild(node, visit);
@@ -274,7 +274,7 @@ for (const cancelWhileSaving of [false, true]) {
 }
 console.log("recording cleanup checks passed");
 
-for (const state of ["recording", "inactive", "closing", "stop-error"]) {
+for (const state of ["recording", "inactive", "closing", "stop-error", "software"]) {
   let finished = false;
   const session = {
     recordingId: 'cancel-without-stop-event', settings: {},
@@ -288,7 +288,13 @@ for (const state of ["recording", "inactive", "closing", "stop-error"]) {
   if (state === 'inactive') recorder.state = 'inactive';
   if (state === 'closing') session.closingPart = true;
   if (state === 'stop-error') recorder.stop = () => { throw new Error('encoder stop failed'); };
+  const calls = [];
+  if (state === "software") {
+    recorder.stop = () => calls.push("stop");
+    recorder.dispose = () => calls.push("dispose");
+  }
   cancel(session); // Deliberately never deliver the native stop event.
+  if (state === "software") assert.deepEqual(calls, ["dispose"], "cancellation must skip the normal encoder drain");
   assert.equal(recorder.ondataavailable, null, 'cancel must detach data callbacks without waiting for stop');
   assert.equal(recorder.onerror, null);
   assert.equal(recorder.onstop, null);
@@ -333,7 +339,8 @@ console.log("recording error cleanup checks passed");
 
 // Use the real session, stop, detach and finish handlers with a controlled clock.
 const createLifecycle = new Function("recordingTime", "sendRuntimeMessage", `
-  let directSession = null, now = 1000;
+  let directSession = null, now = 1000, canDraw;
+  const HTMLMediaElement = { HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3 };
   const Date = { now: () => now };
   const MILLISECONDS_PER_SECOND = 1000, MAX_ORIGINAL_STREAM_SECONDS = 600, FINALIZE_REPLY_TIMEOUT_MS = 30000;
   const window = { clearInterval() {}, clearTimeout() {} };
@@ -343,10 +350,11 @@ const createLifecycle = new Function("recordingTime", "sendRuntimeMessage", `
   return {
     start(id, video) {
       directSession = createRecordingSession({ recordingId: id, settings: {} }, video, "video/webm", "webm");
-      watchDirectRecordingSource(directSession);
+      canDraw = watchDirectRecordingSource(directSession);
       return directSession;
     },
     active: () => directSession, saving, setTime(t) { now = t; },
+    sample(t, presented = false, frame) { now = t; return canDraw(presented, frame); },
     elapsed: getRecordingElapsedMs, stop: stopDirectRecording,
     fail: failDirectRecordingSession, finish: finishDirectRecording,
   };
@@ -438,6 +446,55 @@ for (const reason of ["ended", "encoder error", "original limit", "unstarted"]) 
   assert.equal(sent[0].metadata.pausedMs, 3000);
   assert.equal(sent[1].pausedMs, 3000, "time waiting to flush the last chunk must not extend a pause");
 }
+{
+  const video = Object.assign(new EventTarget(), { readyState: 4, currentTime: 40, paused: false });
+  const life = createLifecycle(async () => ({ ok: true }));
+  const session = life.start("silent-loop", video);
+  session.firstFrameAt = session.startedAt = 1000;
+  const events = [];
+  session.recorder = {
+    state: "recording", dispose() {},
+    pause() { this.state = "paused"; events.push("pause"); },
+    resume(at, elapsed) { this.state = "recording"; events.push([at, elapsed]); },
+  };
+  video.currentTime = 41;
+  assert.equal(life.sample(2000), true, "slow encoding with moving playback is not a pause");
+  assert.equal(life.sample(2300), false, "a frozen clock with no waiting event must pause");
+  assert.equal(life.sample(6500), false);
+  assert.equal(life.elapsed(), 1000, "exclude a silent stall from the last known progress");
+  video.seeking = true;
+  video.currentTime = 0;
+  assert.equal(life.sample(6600), false, "seeking alone is not a new frame");
+  video.seeking = false;
+  video.readyState = 2;
+  assert.equal(life.sample(6700), false);
+  video.currentTime = 0.033;
+  assert.equal(life.sample(6800), true, "resume from real playback even without a presentation callback");
+  session.resumeOnFrame();
+  assert.deepEqual(events, ["pause", [6800, 1000]]);
+  life.setTime(7000);
+  assert.equal(life.elapsed(), 1200);
+}
+{
+  const sent = [];
+  const video = Object.assign(new EventTarget(), { readyState: 2, currentTime: 4, paused: true });
+  const life = createLifecycle(async message => { sent.push(message); return { ok: true }; });
+  const session = life.start("waiting", video);
+  session.startOnFrame = () => {};
+  assert.equal(life.sample(12000), false);
+  assert.equal(life.sample(24000), false);
+  assert.equal(life.active(), session, "a deliberate pause is not a failed start");
+  video.paused = false;
+  assert.equal(life.sample(25000), false);
+  assert.equal(life.sample(35100), false);
+  assert.equal(life.active(), null);
+  assert.equal(sent[0].type, "RECORDING_ERROR");
+  assert.equal(sent[0].recordingId, "waiting");
+  assert.equal(session.video, null);
+  assert.equal(life.start("next", video).recordingId, "next");
+  video.currentTime += 0.03;
+  assert.equal(life.sample(35200), true, "allow starting from an advancing player with only current data");
+}
 console.log("recording pause, automatic stop and concurrent save checks passed");
 
 const video = { paused: false, readyState: 4, videoWidth: 1920, videoHeight: 1080, frame: 1, getVideoPlaybackQuality() { return { totalVideoFrames: this.frame }; } };
@@ -449,7 +506,7 @@ const draw = new Function("video", "paintPlacements", "computeDirectCropFromSele
   let layoutVideoWidth = video.videoWidth, layoutVideoHeight = video.videoHeight;
   const layoutDependsOnlyOnVideoSize = true;
   let startupStartedAt;
-  const HTMLMediaElement = { HAVE_CURRENT_DATA: 2 };
+  const canDrawFrame = () => !video.paused && video.readyState >= 2;
   const sourceRegions = [{}], session = { placements: [] };
   const getCropLayoutKey = () => 'fixed';
   return ${ts.transpile(drawFrameSource, { target: ts.ScriptTarget.ES2022 })};
@@ -484,7 +541,7 @@ const checkStartupGap = new Function("video", "clock", "STARTUP_SHORT_STALL_WIND
   const STARTUP_FRAME_GAP_MS = 150, STARTUP_TRIM_MIN_SECONDS = 0.15, STARTUP_STALL_WINDOW_SECONDS = 2.5, STARTUP_TRIM_MAX_SECONDS = 5;
   const STARTUP_SHORT_STALL_SECONDS = 0.09;
   const MILLISECONDS_PER_SECOND = 1000, performance = { now: () => clock.now };
-  const HTMLMediaElement = { HAVE_CURRENT_DATA: 2 }, session = { placements: [] };
+  const canDrawFrame = () => true, session = { placements: [] };
   const paintPlacements = () => !clock.blocked;
   return { session, draw: ${ts.transpile(drawFrameSource, { target: ts.ScriptTarget.ES2022 }).trim().replace(/;$/, "")} };
 `);
@@ -627,7 +684,7 @@ const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRe
       };
     } else if (session.fullPlayer) session.recorder = { state: 'recording' };
   };
-  const watchDirectRecordingSource = () => {}, renderRecordingState = () => {};
+  const watchDirectRecordingSource = () => () => true, renderRecordingState = () => {};
   const loadState = async () => ({ recordingState: {} });
   const HIGH_RECORDING_FRAME_RATE = 60, STANDARD_RECORDING_FRAME_RATE = 30, MILLISECONDS_PER_SECOND = 1000;
   const RECORDING_FORMAT = { mp4: "mp4", webm: "webm" };

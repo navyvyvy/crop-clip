@@ -137,7 +137,10 @@ export function requestDirectPartStop(session: DirectRecordingSession): void {
   try {
     // stop() delivers the final data; keep its handlers until onstop finishes saving.
     // An asynchronous encoder failure can set inactive before its final events.
-    if (session.recorder.state !== "inactive") session.recorder.stop();
+    // A cancelled software recording releases its pending pictures in dispose().
+    // Do not start the normal final-frame drain or finalize a discarded file.
+    const discard = session.cancelRequested && "dispose" in session.recorder;
+    if (!discard && session.recorder.state !== "inactive") session.recorder.stop();
     if (!session.cancelRequested && session.finishAfterStop) {
       // Slow encoding may take longer than the timeout in total. Recover
       // only after a full interval with no further pictures or output.

@@ -1,5 +1,41 @@
 const playerCaptureStreams = new WeakMap<HTMLVideoElement, MediaStream>();
 
+export function watchPlayerDetachment(video: HTMLVideoElement, onDetached: () => void): (() => void) | undefined {
+  // The reusable audio source already reports removal to the active recording,
+  // even after a screen recording switches to the broadcast original.
+  if (playerCaptureStreams.has(video)) return;
+  let parents: Node[] = [];
+  let detachTimer = 0;
+  const observer = new MutationObserver(() => {
+    if (video.isConnected || !detachTimer) checkAttachment();
+  });
+  const disconnect = () => {
+    window.clearTimeout(detachTimer);
+    observer.disconnect();
+    parents = [];
+  };
+  function checkAttachment() {
+    if (video.isConnected) {
+      window.clearTimeout(detachTimer);
+      detachTimer = 0;
+      const next: Node[] = [];
+      for (let parent = video.parentNode; parent; parent = parent.parentNode) next.push(parent);
+      if (next.length === parents.length && next.every((parent, index) => parent === parents[index])) return;
+      observer.disconnect();
+      next.forEach(parent => observer.observe(parent, { childList: true }));
+      parents = next;
+    } else if (!detachTimer) {
+      // SPA layouts can temporarily remove the video before mounting a mini player.
+      detachTimer = window.setTimeout(checkAttachment, 1000);
+    } else {
+      disconnect();
+      onDetached();
+    }
+  }
+  checkAttachment();
+  return disconnect;
+}
+
 export function getVideoStream(video: HTMLVideoElement, onDetached: (video: HTMLVideoElement) => void): MediaStream | null {
   const source = video as HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream };
   let stream = playerCaptureStreams.get(video);
@@ -27,41 +63,13 @@ export function getVideoStream(video: HTMLVideoElement, onDetached: (video: HTML
     };
     captured.getTracks().forEach(prepareTrack);
     captured.addEventListener("addtrack", (event) => prepareTrack(event.track));
-    playerCaptureStreams.set(video, captured);
-    let parents: Node[] = [];
-    let detachTimer = 0;
-    const watchParents = () => {
-      const next: Node[] = [];
-      for (let parent = video.parentNode; parent; parent = parent.parentNode) next.push(parent);
-      if (next.length === parents.length && next.every((parent, index) => parent === parents[index])) return;
-      detachObserver.disconnect();
-      next.forEach(parent => detachObserver.observe(parent, { childList: true }));
-      parents = next;
-    };
-    const checkAttachment = () => {
-      if (video.isConnected) {
-        window.clearTimeout(detachTimer);
-        detachTimer = 0;
-        watchParents();
-        return;
-      }
-      // SPA layouts may detach the playing element before mounting the mini player.
-      // Allow one second for reattachment, then release a genuinely removed player.
-      if (!detachTimer) {
-        detachTimer = window.setTimeout(checkAttachment, 1000);
-        return;
-      }
+    watchPlayerDetachment(video, () => {
       released = true;
-      detachObserver.disconnect();
-      parents = [];
       playerCaptureStreams.delete(video);
       onDetached(video);
       captured.getTracks().forEach(prepareTrack);
-    };
-    const detachObserver = new MutationObserver(() => {
-      if (video.isConnected || !detachTimer) checkAttachment();
     });
-    watchParents();
+    playerCaptureStreams.set(video, captured);
   }
   return new MediaStream(stream.getAudioTracks().filter(track => track.readyState === "live").map(track => {
     const clone = track.clone();

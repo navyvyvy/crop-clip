@@ -1,6 +1,6 @@
 import { stopRecordingStream, releaseDirectRecordingCapture, releaseDirectRecordingRecorder, requestDirectPartStop, type DirectRecordingSession } from "./recording_session.js";
 import * as recordingTime from "../shared/recording_time.js";
-import { getVideoStream } from "./player_capture.js";
+import { getVideoStream, watchPlayerDetachment } from "./player_capture.js";
 import { createVideoFrameCapture, getNextRecordingFrameDeadline } from "./frame_capture.js";
 import { canUseSoftwareRecording, prepareSoftwareRecorder } from "./software_recording.js";
 import { openMatchingOriginalStream, type OriginalStreamProbe } from "./original_stream.js";
@@ -336,18 +336,19 @@ export function createRecordingController({
     void stopDirectRecording(session.recordingId).catch(ignoreRecordingRejection);
   }
 
-  function watchDirectRecordingSource(session: DirectRecordingSession): void {
+  function watchDirectRecordingSource(session: DirectRecordingSession) {
     const video = session.video;
-    if (!video) return;
+    if (!video) return () => false;
     const stop = () => stopDirectRecordingAfterSourceChange(session);
     const sourceTracks = session.sourceStream?.getTracks() ?? [];
     const events = ["ended", "loadstart", "emptied"];
-    const pause = () => {
+    const pauseAt = (at: number) => {
       if (session.stopRequested || session.cleanedUp || session.pausedAt !== undefined) return;
-      session.pausedAt = Date.now();
+      session.pausedAt = at;
       session.originalProbe?.abort();
       if (session.recorder?.state === "recording") session.recorder.pause();
     };
+    const pause = () => pauseAt(Date.now());
     const resume = () => {
       if (session.stopRequested || session.cleanedUp || video.paused || session.pausedAt === undefined) return;
       const at = Date.now();
@@ -373,6 +374,44 @@ export function createRecordingController({
       video.removeEventListener("playing", resume);
       events.forEach(event => video.removeEventListener(event, stop));
       sourceTracks.forEach((track) => track.removeEventListener("ended", stop));
+    };
+
+    // Some players freeze at a loop or a seek without emitting "waiting".
+    // Measure the player itself. A busy encoder rejecting frames is not a pause.
+    let position = video.currentTime;
+    let frames: number | undefined = video.getVideoPlaybackQuality?.().totalVideoFrames;
+    let lastProgressAt = Date.now();
+    let stalled = false;
+    let waitingSince: number | undefined;
+    return (presented: boolean, frame?: number) => {
+      const now = Date.now();
+      const available = !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+      const advanced = available && (presented || video.currentTime !== position || frame !== frames);
+      position = video.currentTime;
+      frames = frame;
+      if (advanced || video.paused) {
+        lastProgressAt = now;
+        stalled = false;
+      }
+      if (video.paused) {
+        waitingSince = undefined;
+        if (session.firstFrameAt !== undefined) pauseAt(now);
+        return false;
+      }
+      if (!advanced && session.firstFrameAt !== undefined && now - lastProgressAt >= 250) {
+        stalled = true;
+        pauseAt(lastProgressAt);
+      }
+      // With only the current picture buffered, a moving player can still
+      // deliver a real frame without a presentation callback (e.g. hidden tab).
+      const ready = available && !stalled && (advanced || video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA);
+      if (session.startOnFrame && !ready) {
+        waitingSince ??= now;
+        if (now - waitingSince >= 10 * MILLISECONDS_PER_SECOND) {
+          failDirectRecordingSession(session, new Error("영상 재생이 멈춰 녹화를 시작하지 못했습니다. 재생 후 다시 시도하세요."));
+        }
+      }
+      return ready;
     };
   }
 
@@ -608,9 +647,14 @@ export function createRecordingController({
     };
     const stop = () => stopDirectRecordingAfterSourceChange(session);
     const stopEvents = ["ended", "loadstart", "emptied", "seeking", "resize"];
+    // A ready original can start before the player ever supplies a capture stream.
+    const disconnect = watchPlayerDetachment(video, () => {
+      if (directSession === session) handleDetachedPlayer(video);
+    });
     stopEvents.forEach(event => video.addEventListener(event, stop));
     video.addEventListener("timeupdate", updatePlaybackTime);
     session.sourceChangeCleanup = () => {
+      disconnect?.();
       stopEvents.forEach(event => video.removeEventListener(event, stop));
       video.removeEventListener("timeupdate", updatePlaybackTime);
     };
@@ -819,11 +863,12 @@ export function createRecordingController({
     let lastStartupFrameAt = 0;
     let lastStartupMediaTime = video.currentTime;
 
+    let canDrawFrame: ReturnType<typeof watchDirectRecordingSource>;
     const drawFrame = (fromVideoCallback = false) => {
       if (startupStartedAt !== undefined && (video.paused || video.seeking || session.pausedAt !== undefined)) startupStartedAt = undefined;
-      if (video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || session.cleanedUp) return false;
-      if ((session.pausedAt !== undefined || session.startOnFrame) && !fromVideoCallback && video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return false;
+      if (session.cleanedUp) return false;
       const frame = video.getVideoPlaybackQuality?.().totalVideoFrames;
+      if (!canDrawFrame(fromVideoCallback, frame)) return false;
       const frameReported = fromVideoCallback || frame === undefined || frame !== lastPaintedFrame;
       // Native capture can check the actual frame when the display counter lags.
       if (!frameCapture && !frameReported) return false;
@@ -899,7 +944,7 @@ export function createRecordingController({
 
     directSession = session;
     try {
-      watchDirectRecordingSource(session);
+      canDrawFrame = watchDirectRecordingSource(session);
       const start = () => {
         session.startOnFrame = undefined;
         session.collectingOpening = preferSoftware;
@@ -949,7 +994,7 @@ export function createRecordingController({
           recordFrame(now);
         }
       }, Math.round(frameInterval));
-      if (video.paused || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+      if (video.paused || video.seeking || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
         // A paused player may have a displayable frame, but there is no recording
         // clock yet. Leave the command responsive and arm both tracks together.
         session.startOnFrame = () => {

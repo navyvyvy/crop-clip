@@ -59,6 +59,8 @@ const requiredChecks = {
   ],
   "recording-startup.spec.mjs": [
     "WebM fallback pauses both tracks and both timers until playback resumes",
+    "WebM fallback detects a silent playback stall and resumes without frame callbacks",
+    "ready original survives a brief move and saves when the player is replaced",
     "ready broadcast originals record without starting the screen encoder",
     "original recording uses the rewound fragment and returns to live after cancellation",
     "a recording with audio before its first video frame opens on video",

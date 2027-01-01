@@ -186,7 +186,7 @@ for (let i = 0; i < 3; i++) {
   now += 33;
 }
 assert.equal(workerCapture.paint(drawFrame, true, 'direct'), false, 'an unresponsive worker cannot retain unlimited frames');
-for (const _ of pictures) channel.received();
+for (const _ of pictures) channel.received(false, false);
 hd.timestamp = 0;
 assert.equal(workerCapture.paint(drawFrame, true, 'direct'), true);
 assert.equal(pictures.at(-1).timestamp, now * 1000, 'a rewind must not change the outgoing clock');
@@ -230,14 +230,81 @@ await tick();
   }
   queue.start();
   assert.deepEqual(posted.map(p => p.timestamp - posted[0].timestamp), [0, 33_000, 66_000, 99_000, 132_000]);
-  assert.deepEqual(posted.map(p => p.frame.source === canvas), [false, false, false, true, true]);
-  queue.received();
+  assert.deepEqual(posted.map(p => p.frame.source === canvas), [false, true, true, true, true],
+    'only the first snapshot may reserve a decoder surface during preparation');
+  queue.received(true, false);
   now += 33;
   player.timestamp += 33_333;
   assert.equal(capture.paint(drawFrame, true, 'direct'), true);
   assert.ok(posted.at(-1).frame.source instanceof VideoFrame);
+  assert.equal(posted.at(-1).detach, true, 'detach decoder pictures queued behind earlier canvas snapshots');
   capture.close();
   for (const { frame } of posted) frame.close();
+}
+
+// A cold worker can finish preparation just as its encoder stalls.
+{
+  const player = { ...hd, playbackRate: 1 };
+  const capture = createVideoFrameCapture(player, assert.fail, 1000 / 30);
+  const sent = [];
+  const input = capture.connectWorker({ postMessage({ frame, timestamp }) {
+    sent.push(timestamp);
+    frame.close();
+  } });
+  const first = now;
+  for (let i = 0; i < 40; i++) {
+    now = first + i * 1000 / 30;
+    player.timestamp += 33_333;
+    if (i === 30) input.start();
+    capture.paint(drawFrame, true, i < 30 ? 'opening' : 'direct', true);
+  }
+  assert.equal(sent[0], Math.round(first * 1000));
+  assert.ok(sent.at(-1) - sent[0] >= 1_200_000, 'leave room for the first frames after handoff');
+  assert.ok(sent.slice(1).every((t, i) => t - sent[i] <= (t - sent[0] < 1_000_000 ? 67_000 : 100_000)));
+  capture.close();
+}
+
+// Stop consuming for 1.48s. An empty decoder slot is not an empty encode
+// slot. Completed snapshots may release the former before the latter.
+for (const detach of [true, false]) {
+  const player = { ...hd, playbackRate: 1 };
+  const capture = createVideoFrameCapture(player, assert.fail, 1000 / 30);
+  const sent = [];
+  const input = capture.connectWorker({ postMessage(message) {
+    sent.push(message);
+    message.frame.close();
+  } });
+  input.start();
+  const paint = () => {
+    now += 1000 / 30;
+    player.timestamp += 33_333;
+    const taken = capture.paint(drawFrame, true, 'direct', true);
+    if (taken && sent.at(-1).detach && detach) input.released();
+    return taken;
+  };
+  for (let i = 0; i < 45; i++) paint();
+  const pts = sent.map(m => m.timestamp - sent[0].timestamp);
+  assert.ok(pts.at(-1) >= 1_366_000, 'capture must continue throughout the stall');
+  assert.ok(pts.slice(1).every((t, i) => t > pts[i] && t - pts[i] <= 100_000));
+  assert.equal(sent.filter(m => m.direct).length, detach ? sent.length : 3);
+  const pending = sent.splice(0);
+  for (const m of pending) input.received(m.direct, detach && m.detach);
+  for (let i = 0; i < 10; i++) {
+    assert.ok(paint(), 'resume the configured rate as soon as the queue clears');
+    assert.equal(sent.at(-1).direct, true);
+    assert.equal(sent.at(-1).detach, false);
+    input.received(true, false);
+  }
+  sent.length = 0;
+  for (let i = 0; i < 180; i++) paint();
+  if (detach) {
+    const span = sent.at(-1).timestamp - sent[0].timestamp;
+    assert.ok(span >= 3_200_000, 'keep covering the scene when a compact queue is blocked for three seconds');
+  }
+  const cost = sent.reduce((sum, m) => sum + (m.direct ? 1 : 2), 0);
+  assert.ok(cost >= 59 && cost <= 60, 'bound both compact and canvas pictures when encoding never resumes');
+  assert.equal(paint(), false);
+  capture.close();
 }
 
 // The fallback timer can see the same surface again hundreds of milliseconds
@@ -278,7 +345,7 @@ for (const end of ['caught up', 'seek', 'dispose', 'overshoot']) {
     now = start + elapsed;
     player.timestamp = media * 1000;
     assert.equal(capture.paint(drawFrame, true, 'direct'), true);
-    input.received();
+    input.received(true, false);
   }
   now += 443;
   assert.equal(input.drain(() => finished++), true);
@@ -290,7 +357,7 @@ for (const end of ['caught up', 'seek', 'dispose', 'overshoot']) {
     for (const media of [4110, 4300, end === 'overshoot' ? 4477 : 4470]) {
       player.timestamp = media * 1000;
       callback();
-      input.received();
+      if (media <= 4476) input.received(true, false);
     }
   }
   assert.equal(finished, Number(end !== 'dispose'));
@@ -301,11 +368,27 @@ for (const end of ['caught up', 'seek', 'dispose', 'overshoot']) {
 
 // Hold the real worker's encode loop behind a busy encoder. Stop while the
 // remaining pictures are still unread, including pictures preceding a pause.
-{
+for (const discard of [false, true]) {
+  const frameStart = frames.length;
   const source = fs.readFileSync(new URL('../src/content/software_recording_worker.ts', import.meta.url), 'utf8');
   const body = ts.transpile(source.replace(/^import .*$/gm, ''), { target: ts.ScriptTarget.ES2022 });
-  const encoded = [], replies = [];
-  let release;
+  const encoded = [], replies = [], audio = [], samples = [];
+  let release, releaseAudio;
+  const blockedAudio = new Promise(resolve => { releaseAudio = resolve; });
+  class AudioSample {
+    constructor(data) { this.data = data; }
+    setTimestamp(seconds) { this.timestamp = Math.round(seconds * 1e6); }
+    close() { this.data.close(); }
+  }
+  const sink = { async add(sample) {
+    audio.push(sample.timestamp);
+    await blockedAudio;
+  } };
+  const packet = timestamp => {
+    const data = { timestamp, duration: 33_000, close() { this.closed = true; } };
+    samples.push(data);
+    return { type: 'audio', data };
+  };
   const encoder = {
     encodeQueueSize: 4,
     addEventListener(event, listener) {
@@ -316,40 +399,139 @@ for (const end of ['caught up', 'seek', 'dispose', 'overshoot']) {
     async flush() { assert.equal(encoded.length, 10, 'drain every submitted frame before flushing'); },
     close() {},
   };
-  const run = new Function('createRecordingTimeline', 'US_PER_SECOND', 'STANDARD_RECORDING_FRAME_RATE', 'encoder', 'postMessage', `
+  const run = new Function('createRecordingTimeline', 'US_PER_SECOND', 'STANDARD_RECORDING_FRAME_RATE', 'encoder', 'postMessage', 'AudioSample', 'sink', `
     let onmessage;
     const addEventListener = (_, callback) => { onmessage = callback; };
     ${body}
     videoEncoder = encoder;
+    audioSource = sink;
     recording = { async finalize() {} };
     started = true;
     return data => onmessage({ data });
-  `)(createRecordingTimeline, 1_000_000, 30, encoder, message => replies.push(message));
+  `)(createRecordingTimeline, 1_000_000, 30, encoder, message => replies.push(message), AudioSample, sink);
   run({ type: 'start', captureStartedAt: Date.now(), tracks: { video: 'frames' } });
   const inputs = [];
   for (let i = 0; i < 10; i++) {
     if (i === 5) {
       run({ type: 'pause' });
+      run(packet(165_000));
+      assert.ok(samples.at(-1).closed, 'release audio received while paused');
       now += 800;
       run({ type: 'resume', at: Date.now(), elapsedMs: 165, videoClockUs: 2_000_000 });
     }
     // The decoder clock rewinds, the transferred capture clock stays monotonic.
-    const frame = new VideoFrame({ timestamp: (i % 5) * 33_000, format: 'NV12' });
+    const frame = new VideoFrame({ ...hd, timestamp: (i % 5) * 33_000, format: 'NV12',
+      colorSpace: { toJSON: () => hd.colorSpace }, allocationSize: () => 12,
+      async copyTo(bytes) {
+        if (i === 2) throw Error('simulated readback failure');
+        bytes[0] = i;
+        return [{ offset: 0, stride: 4 }];
+      },
+    });
     inputs.push(frame);
-    run({ type: 'frame', timestamp: i < 5 ? 1_000_000 + i * 33_000 : 2_000_000 + (i - 5) * 33_000, frame });
+    run(packet((i % 5) * 33_000));
+    run({ type: 'frame', direct: true, detach: i > 0,
+      timestamp: i < 5 ? 1_000_000 + i * 33_000 : 2_000_000 + (i - 5) * 33_000, frame });
     now += 33;
     if (!i) await tick();
   }
-  run({ type: 'stop' });
+  if (!discard) run({ type: 'stop' });
   await tick();
   assert.equal(encoded.length, 0);
+  assert.equal(replies.some(r => r.type === 'frame-read'), false, 'encoder still owns the first input');
+  assert.equal(replies.filter(r => r.type === 'surface-released').length, 8);
+  assert.equal(inputs[2].closed, undefined, 'preserve the source when snapshotting fails');
+  assert.ok(inputs[9].closed, 'release a copied surface without waiting for the busy encoder');
   assert.equal(replies.some(r => r.type === 'stopped'), false);
+  if (discard) {
+    run({ type: 'discard' });
+    assert.deepEqual(replies.at(-1), { type: 'discarded' });
+    assert.ok(samples.every(data => data.closed), 'close blocked and queued audio before acknowledging cancellation');
+    assert.ok(frames.slice(frameStart).every(frame => frame.closed), 'release unread frames, copies and blocked input before acknowledging cancellation');
+  }
   release();
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(replies.some(r => r.type === 'stopped'), false, 'wait for the audio writer as well as video');
+  assert.deepEqual(audio, [0]);
+  releaseAudio();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(samples.every(data => data.closed));
+  if (discard) {
+    assert.deepEqual(audio, [0]);
+    assert.deepEqual(encoded, [], 'an encoder becoming writable cannot revive cancelled work');
+    assert.equal(replies.some(r => r.type === 'stopped'), false);
+    continue;
+  }
   assert.deepEqual(encoded, inputs.map((_, i) => i * 33_000));
+  assert.deepEqual(audio, encoded, 'a slow audio write cannot move older samples past a resume or lose the tail');
+  assert.equal(replies.filter(r => r.type === 'audio-read').length, samples.length);
   assert.ok(inputs.every(frame => frame.closed));
-  assert.equal(replies.filter(r => r.type === 'frame-read').length, inputs.length);
+  assert.deepEqual(replies.filter(r => r.type === 'frame-read').map(r => r.detached), inputs.map((_, i) => i !== 0 && i !== 2));
   assert.deepEqual(replies.at(-1), { type: 'stopped' });
+}
+
+// A cancelled worker cannot deliver more chunks to the next recording. Wait
+// only for its cleanup reply and bound the lifetime of an unresponsive worker.
+{
+  const source = fs.readFileSync(new URL('../src/content/software_recording.ts', import.meta.url), 'utf8');
+  const body = ts.transpile(source.slice(source.indexOf('function releaseWorker('), source.indexOf('export function canUseSoftwareRecording(')), { target: ts.ScriptTarget.ES2022 });
+  const connect = new Function(body + ';return connectAudioInput;')();
+  const packets = [];
+  let read, cancelled = 0;
+  const reader = { read() { return new Promise(resolve => { read = resolve; }); }, async cancel() { cancelled++; } };
+  const push = async index => {
+    const value = { index, close() { this.closed = true; } };
+    const complete = read;
+    read = undefined;
+    complete({ value });
+    await tick();
+    return value;
+  };
+  const input = connect({ getReader: () => reader }, { postMessage(message, transfer) {
+    assert.equal(message.type, 'audio');
+    assert.deepEqual(transfer, [message.data]);
+    packets.push(message.data.index);
+  } }, 2, assert.fail);
+  input.start();
+  await push(1);
+  await push(2);
+  assert.equal(read, undefined, 'do not accumulate audio while a worker is blocked');
+  input.received();
+  await push(3);
+  input.received();
+  input.close();
+  input.close();
+  assert.ok((await push(4)).closed, 'a late audio read after stop must be closed locally');
+  assert.deepEqual(packets, [1, 2, 3]);
+  assert.equal(cancelled, 1);
+
+  for (const outcome of ['stopped', 'discarded', 'timeout', 'post failed']) {
+    let timeout;
+    const calls = [];
+    const release = new Function('setTimeout', 'clearTimeout', body + ';return releaseWorker;')(
+      (callback, delay) => { assert.equal(delay, 2000); return timeout = callback; },
+      timer => { assert.equal(timer, timeout); timeout = undefined; });
+    const worker = {
+      onmessage() { assert.fail('stale recording callback'); },
+      postMessage(message) {
+        assert.deepEqual(message, { type: 'discard' });
+        calls.push('discard');
+        if (outcome === 'post failed') throw new Error('unreachable worker');
+      },
+      terminate() { calls.push('terminate'); },
+    };
+    release(worker, outcome !== 'stopped');
+    if (outcome === 'discarded' || outcome === 'timeout') {
+      worker.onmessage({ data: { type: 'chunk' } });
+      assert.deepEqual(calls, ['discard']);
+      if (outcome === 'timeout') timeout();
+      else worker.onmessage({ data: { type: 'discarded' } });
+    }
+    assert.deepEqual(calls, outcome === 'stopped' ? ['terminate'] : ['discard', 'terminate']);
+    assert.equal(timeout, undefined);
+    assert.equal(worker.onmessage, null);
+    assert.equal(worker.onerror, null);
+  }
 }
 
 // Load the unbundled worker selector with the capabilities of a supported browser.

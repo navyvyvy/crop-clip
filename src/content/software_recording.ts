@@ -28,8 +28,75 @@ export interface SoftwareRecorder {
 }
 
 type FrameCapture = NonNullable<ReturnType<typeof createVideoFrameCapture>>;
-type WorkerReply = { type: "frame-read" } | { type: "gap" } | { type: "ready" } | { type: "started"; mimeType: string } | { type: "chunk"; blob: Blob }
-  | { type: "error"; error: string } | { type: "stopped" };
+type WorkerReply = { type: "frame-read"; direct: boolean; detached: boolean } | { type: "surface-released" }
+  | { type: "audio-read" } | { type: "gap" } | { type: "ready" } | { type: "started"; mimeType: string } | { type: "chunk"; blob: Blob }
+  | { type: "error"; error: string } | { type: "stopped" } | { type: "discarded" };
+
+// Worker.terminate() alone can strand transferred VideoFrames until GC.
+// Disconnect all session callbacks first. An unresponsive worker must not
+// block the next recording or outlive this bounded cleanup attempt.
+function releaseWorker(worker: Worker, hasInput: boolean): void {
+  worker.onmessage = null;
+  worker.onerror = null;
+  if (!hasInput) return worker.terminate();
+  const terminate = () => {
+    clearTimeout(timeout);
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.terminate();
+  };
+  const timeout = setTimeout(terminate, 2_000);
+  worker.onerror = terminate;
+  worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
+    if (data.type === "discarded" || data.type === "stopped") terminate();
+  };
+  try {
+    worker.postMessage({ type: "discard" });
+  } catch {
+    terminate();
+  }
+}
+
+// Reading a transferred stream in the encoder makes each audio packet wait
+// for a round trip. Keep a bounded number in flight on the same ordered port
+// as the pictures, pause/resume and stop. Only the producer stops at stop().
+function connectAudioInput(stream: ReadableStream<AudioData>, worker: Worker, limit: number, fail: () => void) {
+  const reader = stream.getReader();
+  let closed = false;
+  let pending = 0;
+  async function read() {
+    try {
+      while (!closed && pending < limit) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        if (closed) {
+          value.close();
+          return;
+        }
+        try {
+          worker.postMessage({ type: "audio", data: value }, [value]);
+          pending++;
+        } catch (error) {
+          value.close();
+          throw error;
+        }
+      }
+    } catch {
+      if (!closed) fail();
+    }
+  }
+  return {
+    start() { void read(); },
+    received() {
+      if (--pending === limit - 1) void read();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      void reader.cancel().catch(() => {});
+    },
+  };
+}
 
 export function canUseSoftwareRecording(video: HTMLVideoElement | null, settings: Settings): boolean {
   if (!softwareRecordingEnabled || !("MediaStreamTrackProcessor" in globalThis) || !video
@@ -59,9 +126,10 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
   }
 
   let recorder: SoftwareRecorder | undefined;
+  let hasInput = false;
   let input: ReturnType<FrameCapture["connectWorker"]> | undefined;
   let videoStream: ReadableStream<VideoFrame> | undefined;
-  let audioStream: ReadableStream<AudioData> | undefined;
+  let sound: ReturnType<typeof connectAudioInput> | undefined;
   let playbackClock: AudioContext | undefined;
   let abortPreparation: (() => void) | undefined;
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(2_000)]);
@@ -73,7 +141,10 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
     const videoFrames = Math.ceil(windowMs * STANDARD_RECORDING_FRAME_RATE / MILLISECONDS_PER_SECOND);
     const audioPackets = Math.ceil(windowMs / 10); // Typical capture packets span 10ms.
     if (!input) videoStream = new Processor<VideoFrame>({ track: video, maxBufferSize: videoFrames }).readable;
-    audioStream = audio ? new Processor<AudioData>({ track: audio, maxBufferSize: audioPackets }).readable : undefined;
+    if (audio) {
+      const stream = new Processor<AudioData>({ track: audio, maxBufferSize: audioPackets }).readable;
+      sound = connectAudioInput(stream, worker, audioPackets, () => recorder?.onerror?.());
+    }
     await new Promise<void>((resolve, reject) => {
       abortPreparation = () => reject(signal.reason);
       signal.addEventListener("abort", abortPreparation, { once: true });
@@ -101,10 +172,11 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
       start(firstFrameAt) {
         const transfer: Transferable[] = [];
         if (videoStream) transfer.push(videoStream);
-        if (audioStream) transfer.push(audioStream);
         worker.postMessage({ type: "start", captureStartedAt: firstFrameAt ?? prepared.captureStartedAt, audioDelayUs,
-          tracks: { video: videoStream ?? "frames", audio: audioStream } }, transfer);
+          tracks: { video: videoStream ?? "frames" } }, transfer);
+        hasInput = true;
         input?.start();
+        sound?.start();
         prepared.state = "recording";
       },
       pause() {
@@ -121,23 +193,27 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
         const running = prepared.state === "recording";
         prepared.state = "inactive";
         const finish = () => worker.postMessage({ type: "stop" });
-        if (running && input?.drain(finish)) worker.postMessage({ type: "stop-audio" });
-        else finish();
+        sound?.close();
+        if (!running || !input?.drain(finish)) finish();
       },
       dispose() {
+        sound?.close();
         input?.disconnect();
-        worker.onmessage = null;
-        worker.onerror = null;
-        worker.terminate();
+        releaseWorker(worker, hasInput);
       },
     };
     worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
       if (data.type === "frame-read" || data.type === "chunk") prepared.ondrain?.();
-      if (data.type === "frame-read") input?.received();
+      if (data.type === "frame-read") input?.received(data.direct, data.detached);
+      else if (data.type === "audio-read") sound?.received();
+      else if (data.type === "surface-released") input?.released();
       else if (data.type === "started") { prepared.mimeType = data.mimeType; prepared.onstart?.(); }
       else if (data.type === "gap") prepared.ongap?.();
       else if (data.type === "chunk") prepared.ondataavailable?.({ data: data.blob });
-      else if (data.type === "stopped") prepared.onstop?.();
+      else if (data.type === "stopped") {
+        hasInput = false;
+        prepared.onstop?.();
+      }
       else if (data.type === "error") prepared.onerror?.();
     };
     worker.onerror = () => prepared.onerror?.();
@@ -151,10 +227,8 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
     if (!recorder) {
       input?.disconnect();
       void videoStream?.cancel().catch(() => {});
-      void audioStream?.cancel().catch(() => {});
-      worker.onmessage = null;
-      worker.onerror = null;
-      worker.terminate();
+      sound?.close();
+      releaseWorker(worker, false);
     }
   }
 }

@@ -2,9 +2,11 @@ import { test, expect, prepareVideo, PROFILE_SOURCE_PATH, decodeDownloads, inter
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
-for (const rewind of [false, true]) test(rewind
-  ? 'original recording uses the rewound fragment and returns to live after cancellation'
-  : 'ready broadcast originals record without starting the screen encoder', async ({ extension }) => {
+for (const { name, rewind = false, replace = false } of [
+  { name: 'ready broadcast originals record without starting the screen encoder' },
+  { name: 'original recording uses the rewound fragment and returns to live after cancellation', rewind: true },
+  { name: 'ready original survives a brief move and saves when the player is replaced', replace: true },
+]) test(name, async ({ extension }) => {
   test.setTimeout(90_000);
   const { context, page, worker } = extension;
   const generator = await context.newPage();
@@ -120,7 +122,19 @@ for (const rewind of [false, true]) test(rewind
   const originalStart = await readFirstChunk(recordingId);
   await generator.close();
   await expect.poll(() => video.evaluate(video => video.currentTime)).toBeGreaterThan(originalStart + 1.1);
-  if (!rewind) {
+  if (replace) {
+    // Reparenting the same player for mini mode must keep the session alive.
+    const movedAt = await video.evaluate(async player => {
+      const placeholder = document.createComment('mini player');
+      player.replaceWith(placeholder);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      placeholder.replaceWith(player);
+      await player.play();
+      return player.currentTime;
+    });
+    await expect.poll(() => video.evaluate(v => v.currentTime)).toBeGreaterThan(movedAt + 1.1);
+    expect(await readState()).toMatchObject({ recordingId, status: 'recording', startedAt });
+  } else if (!rewind) {
     await video.evaluate(v => v.pause());
     const timer = page.locator('#crop-clip-chzzk-record-time');
     const paused = await video.evaluate(v => v.currentTime) - originalStart;
@@ -131,10 +145,16 @@ for (const rewind of [false, true]) test(rewind
     await video.evaluate(v => v.play());
     await page.waitForTimeout(450);
   }
-  const opened = context.waitForEvent('page');
-  await page.keyboard.press('e');
+  const opened = context.waitForEvent('page', { timeout: 15_000 });
+  if (replace) {
+    // An SPA can swap the DOM node without ending the old MediaSource.
+    await video.evaluate(player => player.replaceWith(document.createElement('video')));
+  } else {
+    await page.keyboard.press('e');
+  }
   const result = await opened;
   await expect(result.locator('#video-codec')).toHaveText('· H.264');
+  expect(new URL(result.url()).searchParams.get('id')).toBe(recordingId);
   const saved = await result.evaluate(async () => {
     const { getPartsByRecordingId, getRecording } = await import('/shared/idb.js');
     const id = new URL(location.href).searchParams.get('id');
@@ -610,7 +630,9 @@ for (const [format, label, fallback = false, standard = false] of [
   expect(maxDifference, `downloaded color bars ${actual} should match ${expected}`).toBeLessThanOrEqual(8);
 });
 
-test('WebM fallback pauses both tracks and both timers until playback resumes', async ({ extension }) => {
+for (const silent of [false, true]) test(silent
+  ? 'WebM fallback detects a silent playback stall and resumes without frame callbacks'
+  : 'WebM fallback pauses both tracks and both timers until playback resumes', async ({ extension }) => {
   test.setTimeout(90_000);
   const { page, worker, context } = extension;
   const source = await makeContinuitySource(context, worker, 6, 'smptehdbars=size=1920x1080:rate=30', true);
@@ -630,6 +652,24 @@ test('WebM fallback pauses both tracks and both timers until playback resumes', 
     await v.play();
     v.pause();
   }, source);
+  if (silent) await worker.evaluate(async url => {
+    const [tab] = await chrome.tabs.query({ url });
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+      // Keep real playback and capture. Hide only the signals the player can
+      // fail to provide at a loop boundary, in the extension's execution world.
+      const player = document.querySelector('video');
+      const listen = player.addEventListener.bind(player);
+      player.addEventListener = (name, ...args) => {
+        if (!['pause', 'playing', 'waiting'].includes(name)) listen(name, ...args);
+      };
+      Object.defineProperties(player, {
+        paused: { value: false },
+        readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+        requestVideoFrameCallback: { value: () => 0 },
+        cancelVideoFrameCallback: { value: () => {} },
+      });
+    } });
+  }, page.url());
   const timers = [page.locator('#crop-clip-chzzk-record-time'), popup.locator('#recording-time')];
   await page.keyboard.press('e');
   for (const timer of timers) await expect(timer).toHaveText('시작 중');

@@ -104,7 +104,9 @@ test('high bitrate recording releases its worker after preparation cancellation,
       };
       let created = 0;
       let chunks = 0;
+      let discarded = 0;
       const report = () => {
+        document.documentElement.dataset.discardedWorkers = String(discarded);
         document.documentElement.dataset.encoderWorkers = `${created}/${live.size}/${chunks}`;
       };
       window.Worker = class extends BrowserWorker {
@@ -114,6 +116,7 @@ test('high bitrate recording releases its worker after preparation cancellation,
             live.add(this);
             this.addEventListener('message', ({ data }) => {
               if (data.type === 'chunk') { chunks++; report(); }
+              if (data.type === 'discarded') { discarded++; report(); }
             });
             report();
             if (created === 1) return; // Keep the first worker waiting for preparation until cancellation.
@@ -145,6 +148,7 @@ test('high bitrate recording releases its worker after preparation cancellation,
     await expect(html).toHaveAttribute('data-playback-clocks', '0');
     await page.keyboard.press('c');
     await expect(html).toHaveAttribute('data-encoder-workers', new RegExp(`^${cycle}/0/`));
+    await expect(html).toHaveAttribute('data-discarded-workers', String(cycle - 1));
     await expect(button).toHaveAttribute('aria-busy', 'false');
   }
   expect(context.pages().filter(target => target.url().includes('/result/result.html'))).toHaveLength(0);
@@ -156,6 +160,7 @@ test('high bitrate recording releases its worker after preparation cancellation,
   await page.keyboard.press('e');
   const result = await opened;
   await expect(html).toHaveAttribute('data-encoder-workers', /^6\/0\//);
+  await expect(html).toHaveAttribute('data-discarded-workers', '4');
   await expect(html).toHaveAttribute('data-playback-clocks', '0');
   await expect(result.locator('#result-loading')).toBeHidden();
   await expect.poll(() => result.locator('#preview-video').evaluate(video => video.videoWidth)).toBe(1920);
