@@ -804,7 +804,7 @@ export function createRecordingController({
         // Only an unscaled full picture can keep its original pixel layout.
         const { recorder, startedAt } = pending;
         const opening = snapshotOnStart && startedAt === undefined;
-        const fullSource = command.fullPlayer && video.playbackRate === 1
+        const fullSource = command.fullPlayer && video.playbackRate > 0
           && crop?.x === 0 && crop.y === 0 && crop.width === output.width && crop.height === output.height
           && video.videoWidth === output.width && video.videoHeight === output.height;
         const mode = opening ? "opening" : fullSource && recorder && "dispose" in recorder ? "direct" : "canvas";

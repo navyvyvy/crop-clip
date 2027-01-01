@@ -171,6 +171,11 @@ export const MAX_SEEK_SECONDS = 60;
 export const DEFAULT_SEEK_SECONDS = 5;
 export const DEFAULT_AUTO_SPLIT_AFTER_SECONDS = 35;
 export const DEFAULT_AUTO_SPLIT_MAX_MEGABYTES = 40;
+
+export function isFullHdRecordingSize(width: number, height: number): boolean {
+  return width === 1920 && height === 1080;
+}
+
 export const DEFAULT_SHORTCUT_KEYS: ShortcutKeys = {
   selectRegion: "a",
   clearRegion: "x",

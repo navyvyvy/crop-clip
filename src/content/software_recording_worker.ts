@@ -1,7 +1,7 @@
 import { AudioSample, AudioSampleSource, EncodedPacket, EncodedVideoPacketSource, MkvOutputFormat, Mp4OutputFormat, NullTarget, Output, Quality } from "mediabunny";
 
 import { isRecordingGap } from "../shared/recording_time.js";
-import { STANDARD_RECORDING_FRAME_RATE } from "../shared/types.js";
+import { isFullHdRecordingSize, STANDARD_RECORDING_FRAME_RATE } from "../shared/types.js";
 import { createRecordingTimeline, US_PER_SECOND } from "./recording_timeline.js";
 
 const FRAME_DURATION_US = Math.round(US_PER_SECOND / STANDARD_RECORDING_FRAME_RATE);
@@ -73,6 +73,43 @@ function checkpoint(bytes: Uint8Array): void {
   fragments = [];
 }
 
+// Probe with the real dimensions and bitrate. Driver discovery can succeed
+// even when no encoder session is available. Only switch before the first
+// real frame, while the capture queue still owns both tracks.
+async function warmVideoEncoder(config: VideoEncoderConfig, output: EncodedVideoChunkOutputCallback): Promise<VideoEncoder> {
+  const { width, height } = config;
+  const blank = new Uint8Array(width * height * 3 / 2);
+  blank.fill(128, width * height);
+  const frame = new VideoFrame(blank, { format: "NV12", codedWidth: width, codedHeight: height, timestamp: 0, duration: FRAME_DURATION_US });
+  const preferences: HardwareAcceleration[] = isFullHdRecordingSize(width, height)
+    ? ["prefer-hardware", "prefer-software"] : ["prefer-software"];
+  try {
+    for (const hardwareAcceleration of preferences) {
+      const candidate = { ...config, hardwareAcceleration };
+      let encoder: VideoEncoder | undefined;
+      try {
+        if (!(await VideoEncoder.isConfigSupported(candidate)).supported) continue;
+        encoder = new VideoEncoder({ output, error(error) {
+          // flush() rejects initialization failures. Do not also report them
+          // to the session while another encoder can still be tried.
+          if (encoder === videoEncoder) reportError(error);
+        } });
+        encoder.configure(candidate);
+        encoder.encode(frame, { keyFrame: true });
+        await encoder.flush();
+        return encoder;
+      } catch (error) {
+        if (encoder && encoder.state !== "closed") encoder.close();
+        descriptor = undefined;
+        if (hardwareAcceleration === "prefer-software") throw error;
+      }
+    }
+    throw new Error("이 환경에서는 H.264 녹화를 지원하지 않습니다.");
+  } finally {
+    frame.close();
+  }
+}
+
 async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Promise<void> {
   const { format, width, height, bitrate, hasAudio } = command;
   const videoSource = new EncodedVideoPacketSource("avc");
@@ -97,11 +134,10 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
     recording.addAudioTrack(audioSource);
   }
   const config: VideoEncoderConfig = { codec: "avc1.420028", width, height, bitrate, framerate: STANDARD_RECORDING_FRAME_RATE,
-    hardwareAcceleration: "prefer-software", bitrateMode: "constant", latencyMode: "quality", avc: { format: "avc" } };
-  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("이 환경에서는 소프트웨어 H.264 녹화를 지원하지 않습니다.");
+    bitrateMode: "constant", latencyMode: "quality", avc: { format: "avc" } };
   let previousVideoUs = 0;
   let gapReported = false;
-  videoEncoder = new VideoEncoder({ output(chunk, metadata) {
+  const warming = warmVideoEncoder(config, (chunk, metadata) => {
     descriptor = metadata?.decoderConfig ?? descriptor;
     if (!ready) return;
     if (!started) {
@@ -118,18 +154,9 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
     const decoderConfig = descriptor;
     packets = packets.then(() => videoSource.add(packet, { decoderConfig }));
     void packets.catch(reportError);
-  }, error: reportError });
-  videoEncoder.configure(config);
-  const blank = new Uint8Array(width * height * 3 / 2);
-  blank.fill(128, width * height);
-  const frame = new VideoFrame(blank, { format: "NV12", codedWidth: width, codedHeight: height, timestamp: 0, duration: FRAME_DURATION_US });
-  try {
-    videoEncoder.encode(frame, { keyFrame: true });
-  } finally {
-    frame.close();
-  }
+  });
   // The warm-up frame is discarded. Container setup can run during its encode.
-  await Promise.all([videoEncoder.flush(), recording.start()]);
+  [videoEncoder] = await Promise.all([warming, recording.start()]);
   ready = true;
   postMessage({ type: "ready" });
 }

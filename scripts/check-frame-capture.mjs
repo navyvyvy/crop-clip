@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import ts from 'typescript';
 import { createPictureClock, createRecordingTimeline, OPENING_BUFFER_MS } from '../dist/content/recording_timeline.js';
 import { isRecordingGap, pausedDurationMs, screenElapsedMs } from '../dist/shared/recording_time.js';
+import { isFullHdRecordingSize } from '../dist/shared/types.js';
 import { createVideoFrameCapture, getNextRecordingFrameDeadline, supportsDirectFrameCapture } from '../dist/content/frame_capture.js';
 import { findRepairableVideoGaps, readGapProbe } from '../dist/result/webm_gap_repair.js';
 
@@ -43,7 +44,7 @@ const frames = [], writers = [], errors = [];
 globalThis.VideoFrame = class {
   constructor(source, options = {}) {
     if (source instanceof VideoFrame && source.rejectWrap) throw new Error('inaccessible decoder surface');
-    Object.assign(this, source);
+    if (!ArrayBuffer.isView(source)) Object.assign(this, source);
     this.source = source;
     this.timestamp = options.timestamp ?? source.timestamp;
     frames.push(this);
@@ -242,6 +243,69 @@ await tick();
   for (const { frame } of posted) frame.close();
 }
 
+// Mixing full-range canvas frames into limited-range I420 darkened the
+// second through sixth frames of real Chromium H.264 downloads.
+{
+  const player = { ...hd, format: 'I420', playbackRate: 1 };
+  const capture = createVideoFrameCapture(player, assert.fail, 1000 / 30);
+  const sent = [];
+  const input = capture.connectWorker({ postMessage(message) { sent.push(message); message.frame.close(); } });
+  for (let n = 0; n < 12; n++) {
+    now += 33;
+    player.timestamp += 33_333;
+    if (n === 6) input.start();
+    assert.ok(capture.paint(assert.fail, true, n < 6 ? 'opening' : 'direct', true));
+  }
+  assert.equal(sent.length, 12);
+  assert.ok(sent.every(m => m.direct && m.frame.format === 'I420'));
+  assert.ok(sent.slice(1).every(m => m.detach));
+  capture.close();
+}
+
+// A half-full encoder queue used to reject the 50ms picture just before a
+// stall but accept a 17ms picture if it needed a more expensive canvas copy.
+for (const direct of [false, true]) {
+  const player = { ...hd, playbackRate: 1 };
+  const capture = createVideoFrameCapture(player, assert.fail, 1000 / 30);
+  const sent = [];
+  const input = capture.connectWorker({ postMessage(message) { sent.push(message); message.frame.close(); } });
+  input.start();
+  for (let n = 0; n < 15; n++) {
+    now += 33;
+    player.timestamp += 33_333;
+    assert.ok(capture.paint(drawFrame, true, 'canvas', true));
+  }
+  const last = player.timestamp;
+  const start = now;
+  for (const [ms, accepted] of [[17, false], [50, true], [150, true]]) {
+    now = start + ms;
+    player.timestamp = last + ms * 1000;
+    assert.equal(capture.paint(drawFrame, true, direct ? 'direct' : 'canvas', true), accepted);
+  }
+  assert.deepEqual(sent.slice(-3).map(m => m.timestamp - sent.at(-3).timestamp), [0, 50_000, 150_000]);
+  capture.close();
+}
+
+// CHZZK changes playback speed without a pause. Late callbacks must not
+// replace the scaled media spacing with their wall-clock delivery times.
+{
+  const player = { ...hd, playbackRate: 1 };
+  const capture = createVideoFrameCapture(player, assert.fail, 1000 / 30);
+  const sent = [];
+  const input = capture.connectWorker({ postMessage({ frame, timestamp }) { sent.push(timestamp); frame.close(); } });
+  input.start();
+  const start = now;
+  for (const [ms, media, speed] of [[0, 0, 1], [100, 100, 1], [490, 203, 1.03], [500, 306, 1.03], [515, 406, 1]]) {
+    now = start + ms;
+    player.timestamp = media * 1000;
+    player.playbackRate = speed;
+    assert.ok(capture.paint(assert.fail, true, 'direct', true));
+    input.received(true, false);
+  }
+  assert.deepEqual(sent.map(t => t - sent[0]), [0, 100_000, 200_000, 300_000, 400_000]);
+  capture.close();
+}
+
 // A cold worker can finish preparation just as its encoder stalls.
 {
   const player = { ...hd, playbackRate: 1 };
@@ -366,12 +430,46 @@ for (const end of ['caught up', 'seek', 'dispose', 'overshoot']) {
   assert.deepEqual(sent.map(t => (t - sent[0]) / 1000), expected);
 }
 
+const workerSource = fs.readFileSync(new URL('../src/content/software_recording_worker.ts', import.meta.url), 'utf8');
+const workerBody = ts.transpile(workerSource.replace(/^import .*$/gm, ''), { target: ts.ScriptTarget.ES2022 });
+for (const mode of ['supported', 'unsupported', 'busy', 'standard']) {
+  const probes = [], attempts = [], failures = [];
+  class Encoder {
+    static async isConfigSupported({ hardwareAcceleration }) {
+      probes.push(hardwareAcceleration);
+      return { supported: mode !== 'unsupported' || hardwareAcceleration === 'prefer-software' };
+    }
+    constructor({ error }) { this.error = error; attempts.push(this); }
+    configure(config) { this.config = config; }
+    encode(frame) { assert.ok(!frame.closed); this.warmup = frame; }
+    async flush() {
+      if (mode === 'busy' && this.config.hardwareAcceleration === 'prefer-hardware') {
+        const error = Error('encoder session busy');
+        this.error(error);
+        throw error;
+      }
+    }
+    close() { this.state = 'closed'; }
+  }
+  const warm = new Function('VideoEncoder', 'US_PER_SECOND', 'STANDARD_RECORDING_FRAME_RATE', 'isFullHdRecordingSize', 'postMessage', `
+    const addEventListener = () => {};
+    ${workerBody}
+    return warmVideoEncoder;
+  `)(Encoder, 1_000_000, 30, isFullHdRecordingSize, message => failures.push(message));
+  const encoder = await warm(mode === 'standard' ? { width: 852, height: 480 } : { width: 1920, height: 1080 }, assert.fail);
+  assert.deepEqual(probes, mode === 'standard' ? ['prefer-software']
+    : mode === 'supported' ? ['prefer-hardware'] : ['prefer-hardware', 'prefer-software']);
+  assert.equal(encoder.config.hardwareAcceleration, probes.at(-1));
+  assert.equal(encoder.warmup.closed, true);
+  assert.deepEqual(failures, [], 'a failed warmup must not abort the active recording');
+  if (mode === 'busy') assert.equal(attempts[0].state, 'closed');
+  encoder.close();
+}
+
 // Hold the real worker's encode loop behind a busy encoder. Stop while the
 // remaining pictures are still unread, including pictures preceding a pause.
 for (const discard of [false, true]) {
   const frameStart = frames.length;
-  const source = fs.readFileSync(new URL('../src/content/software_recording_worker.ts', import.meta.url), 'utf8');
-  const body = ts.transpile(source.replace(/^import .*$/gm, ''), { target: ts.ScriptTarget.ES2022 });
   const encoded = [], replies = [], audio = [], samples = [];
   let release, releaseAudio;
   const blockedAudio = new Promise(resolve => { releaseAudio = resolve; });
@@ -402,7 +500,7 @@ for (const discard of [false, true]) {
   const run = new Function('createRecordingTimeline', 'US_PER_SECOND', 'STANDARD_RECORDING_FRAME_RATE', 'encoder', 'postMessage', 'AudioSample', 'sink', `
     let onmessage;
     const addEventListener = (_, callback) => { onmessage = callback; };
-    ${body}
+    ${workerBody}
     videoEncoder = encoder;
     audioSource = sink;
     recording = { async finalize() {} };

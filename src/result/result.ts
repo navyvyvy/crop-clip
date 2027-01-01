@@ -576,17 +576,18 @@ async function repairRecordedGaps(part: LoadedPart, opening: boolean, middle: bo
       if (part.size >= DISK_OUTPUT_MIN_BYTES) workspace = await createEditWorkspace(part.recordingId);
       const format = part.extension;
       const name = `output-gap-repaired.${format}`;
-      // Only the audio is re-encoded; keep the codec the recording already uses.
-      const audioCodec = format === RECORDING_FORMAT.webm ? "libvorbis" : part.mimeType.includes("opus") ? "libopus" : "aac";
+      // Bundled libopus crashes on stereo input, including MP4 recorded without AAC support.
+      const audioCodec = format === RECORDING_FORMAT.webm ? "libvorbis" : "aac";
       const output = workspace && await mountEditOutput(ffmpeg, workspace.disk, name);
       const code = await ffmpeg.exec(["-i", inputName, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", buildGapRepairVideoTimestamps(gaps),
         ...(hasAudio ? ["-filter_complex", buildGapRepairAudioFilter(gaps), "-map", "[a]", "-c:a", audioCodec] : []),
         ...(format === RECORDING_FORMAT.webm ? ["-cues_to_front", "1", "-f", getWebmMuxer(part)] : ["-movflags", "+faststart"]), name]);
       if (code !== 0 || await ffmpeg.exec(["-xerror", "-i", name, "-map", "0:v:0", "-frames:v", "1",
         "-abort_on", "empty_output", "-f", "null", "-"]) !== 0) return;
-      const blob = await readEditOutput(ffmpeg, name, `video/${format}`, output);
+      const blob = await readEditOutput(ffmpeg, name, getConvertedMimeType(format), output);
       if (!blob.size) return;
-      return await savePreparedPart({ ...part, blob, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
+      const mimeType = hasAudio && format === RECORDING_FORMAT.mp4 ? blob.type : part.mimeType;
+      return await savePreparedPart({ ...part, blob, mimeType, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
         inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined,
         removedVideoGapSeconds: (part.removedVideoGapSeconds ?? 0) + getRemovedGapSeconds(gaps), seekMetadataVersion: SEEK_METADATA_VERSION }, Boolean(output));
     }, "녹화 파일을 확인하는 중입니다.");

@@ -6,7 +6,7 @@ type FrameTrackConstructor = new (options: { kind: "video" }) => FrameTrack;
 
 // Allow three more pictures while the first canvas write initializes.
 const MAX_OPENING_WRITES = 4;
-const MAX_DECODER_SURFACES = 3;
+const MAX_NV12_SURFACES = 3;
 
 // One NV12/I420 picture uses 1.5 bytes/pixel, a canvas snapshot typically
 // uses four. Budget two compact pictures per canvas slot, leaving headroom.
@@ -24,11 +24,15 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
   let pendingCost = 0;
   let started = false;
   let directCount = 0;
-  let latest: { mediaUs: number; timestamp: number } | undefined;
+  let latest: { mediaUs: number; timestamp: number; playbackRate: number } | undefined;
   let cancelDrain: (() => void) | undefined;
 
-  function canForward() {
-    return directCount < (started ? MAX_DECODER_SURFACES : 1);
+  function canForward(frame: VideoFrame) {
+    // In Chromium the planar software decoder supplies I420 pictures. Mixing
+    // these with full-range canvas snapshots changes levels inside the same
+    // H.264 track. Keep them planar within the existing queue budget. Only
+    // pool-backed NV12 surfaces need the extra, much smaller retention cap.
+    return frame.format === "I420" || directCount < (started ? MAX_NV12_SURFACES : 1);
   }
 
   function send({ frame, timestamp, direct }: Snapshot): void {
@@ -45,25 +49,27 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
 
   return {
     get full() { return pendingCost + CANVAS_COST > capacity; },
-    get canForward() { return canForward(); },
+    canForward,
     // Spread the remaining slots over time instead of leaving one long hole
     // when an overloaded worker stops accepting new pictures. Never rebase PTS.
-    shouldSample(mediaUs: number, direct: boolean) {
+    shouldSample(mediaUs: number, playbackRate: number) {
       if (!latest || mediaUs <= latest.mediaUs) return true;
       // A slow start can otherwise fill the queue before the first read.
       // Reserve a few slots for the handoff without thinning a normal start.
       // A compact frame still needs a full encode. Waiting until the final
       // 12 slots can exhaust all 60 pictures during a sustained encoder stall.
       const remaining = started ? (capacity - pendingCost) / capacity : (limit - opening.length) / limit;
-      const reserve = started ? (direct ? 0.5 : 0.4) : 0.2;
-      if (remaining > reserve) return true;
-      const stride = started && remaining <= reserve / 2 ? 3 : 2;
-      const interval = frameIntervalMs * US_PER_MS;
+      if (remaining > (started ? 0.5 : 0.2)) return true;
+      // At 60fps a 50ms picture can be the last one before the player
+      // stalls. Accept it at moderate load, regardless of the pixel format.
+      // A more expensive canvas picture must never get a shorter interval.
+      const stride = !started ? 2 : remaining <= 0.25 ? 3 : remaining <= 0.4 ? 2 : 1.5;
+      const interval = frameIntervalMs * US_PER_MS * playbackRate;
       return mediaUs - latest.mediaUs >= (stride - 0.25) * interval;
     },
-    write(frame: VideoFrame, direct: boolean, mediaUs?: number) {
-      const item = { frame, timestamp: clock.timestamp(frame.timestamp, mediaUs), direct };
-      latest = mediaUs === undefined ? undefined : { mediaUs, timestamp: item.timestamp };
+    write(frame: VideoFrame, direct: boolean, playbackRate: number, mediaUs?: number) {
+      const item = { frame, timestamp: clock.timestamp(frame.timestamp, mediaUs, playbackRate), direct };
+      latest = mediaUs === undefined ? undefined : { mediaUs, timestamp: item.timestamp, playbackRate };
       if (direct) directCount++;
       if (started) return send(item);
       while (opening.length && (opening.length >= limit || frame.timestamp - opening[0].frame.timestamp >= windowMs * US_PER_MS)) {
@@ -93,14 +99,15 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
     // decoded picture is presented. Only drain that same source up to stop.
     drain(player: HTMLVideoElement, finish: () => void): boolean {
       if (!started || !latest || !player.requestVideoFrameCallback || player.paused || player.seeking
-        || player.ended || player.playbackRate !== 1 || !player.currentSrc) return false;
-      const { mediaUs, timestamp } = latest;
+        || player.ended || player.playbackRate !== latest.playbackRate || !player.currentSrc) return false;
+      const { mediaUs, timestamp, playbackRate } = latest;
       const src = player.currentSrc;
       const stopUs = Math.round(player.currentTime * US_PER_SECOND);
-      const intervalUs = frameIntervalMs * US_PER_MS;
-      const lagUs = stopUs - mediaUs;
-      if (!(lagUs > 2 * intervalUs && lagUs <= OPENING_BUFFER_MS * US_PER_MS)) return false;
-      const cutoff = Math.min(stopUs, mediaUs + Math.round(performance.now() * US_PER_MS) - timestamp);
+      const intervalUs = frameIntervalMs * US_PER_MS * playbackRate;
+      const lagUs = (stopUs - mediaUs) / playbackRate;
+      if (!(lagUs > 2 * frameIntervalMs * US_PER_MS && lagUs <= OPENING_BUFFER_MS * US_PER_MS)) return false;
+      const stoppedAt = Math.round(performance.now() * US_PER_MS);
+      const cutoff = Math.min(stopUs, mediaUs + (stoppedAt - timestamp) * playbackRate);
       if (cutoff <= mediaUs + intervalUs) return false;
       let last = mediaUs;
       const events = new AbortController();
@@ -110,7 +117,7 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
         finish();
       };
       const read = () => {
-        if (player.currentSrc !== src || player.paused || player.seeking || player.playbackRate !== 1) return done();
+          if (player.currentSrc !== src || player.paused || player.seeking || player.playbackRate !== playbackRate) return done();
         try {
           const frame = new VideoFrame(player);
           const time = frame.timestamp;
@@ -118,8 +125,8 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
             frame.close();
             return done();
           }
-          if (time - last >= intervalUs / 2 && canForward() && pendingCost < capacity) {
-            send({ frame, timestamp: timestamp + time - mediaUs, direct: true });
+          if (time - last >= intervalUs / 2 && canForward(frame) && pendingCost < capacity) {
+            send({ frame, timestamp: clock.timestamp(stoppedAt, time, playbackRate), direct: true });
             directCount++;
             last = time;
           } else frame.close();
@@ -243,6 +250,8 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
         // The playback callback can still report a fresh frame when this timestamp is unavailable.
       }
       const sourceTimestamp = original?.timestamp;
+      const playbackRate = source.playbackRate;
+      const useMediaClock = playbackRate === 1 || (fullSource && playbackRate > 0);
       let outputFrame: VideoFrame | undefined;
       try {
         if (!frameReported && (sourceTimestamp === undefined || sourceTimestamp === lastSourceTimestamp)) return false;
@@ -250,7 +259,7 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
         // decoder surface. Never re-anchor a running media clock on that echo.
         if (sourceTimestamp !== undefined && sourceTimestamp === lastSourceTimestamp) {
           if (now - lastWriteAt < frameIntervalMs / 2) return false;
-          if (queue && source.playbackRate === 1) {
+          if (queue && useMediaClock) {
             if (advancingSource) return false;
             // The first echo can precede any evidence that timestamps advance.
             // A source reporting a constant clock must still be recordable.
@@ -265,9 +274,9 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
         if (opening && now - lastWriteAt < openingIntervalMs
           && (sourceTimestamp === undefined || lastSourceTimestamp === undefined
             || Math.abs(sourceTimestamp - lastSourceTimestamp) < openingIntervalMs * US_PER_MS)) return false;
+        if (queue && fullSource && sourceTimestamp !== undefined && !queue.shouldSample(sourceTimestamp, playbackRate)) return false;
         const direct = (mode === "direct" || (opening && queue && fullSource))
-          && (!queue || queue.canForward) && original && canForwardFrame(original, source);
-        if (queue && fullSource && sourceTimestamp !== undefined && !queue.shouldSample(sourceTimestamp, !!direct)) return false;
+          && original && (!queue || queue.canForward(original)) && canForwardFrame(original, source);
         if (direct && original) {
           try {
             outputFrame = new VideoFrame(original, { timestamp });
@@ -298,7 +307,7 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
       lastSourceTimestamp = sourceTimestamp;
       lastWriteAt = now;
       if (queue) {
-        queue.write(outputFrame, decoderSurface, source.playbackRate === 1 && !repeatedStart ? sourceTimestamp : undefined);
+        queue.write(outputFrame, decoderSurface, playbackRate, useMediaClock && !repeatedStart ? sourceTimestamp : undefined);
         return true;
       }
       pendingFrames.add(outputFrame);

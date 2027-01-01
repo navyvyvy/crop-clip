@@ -9,24 +9,22 @@ export const US_PER_SECOND = MILLISECONDS_PER_SECOND * US_PER_MS;
 // Keep their media spacing relative to the first accepted picture, without
 // inheriting a stream's absolute timestamps or an earlier playback segment.
 export function createPictureClock() {
-  let anchor: { mediaUs: number; captureUs: number } | undefined;
+  let previousMediaUs: number | undefined;
   let previousUs = -Infinity;
   return {
-    reset() { anchor = undefined; previousUs = -Infinity; },
-    timestamp(captureUs: number, mediaUs?: number) {
+    reset() { previousMediaUs = undefined; previousUs = -Infinity; },
+    timestamp(captureUs: number, mediaUs?: number, playbackRate = 1) {
       let pts = captureUs;
-      if (mediaUs === undefined) {
-        anchor = undefined;
-      } else {
-        anchor ??= { mediaUs, captureUs };
-        pts = anchor.captureUs + mediaUs - anchor.mediaUs;
-        if (pts <= previousUs || pts > captureUs + 100_000 || pts < captureUs - OPENING_BUFFER_MS * US_PER_MS) {
-          anchor = { mediaUs, captureUs };
-          pts = captureUs;
-        }
+      // A live player can switch to 1.03x to catch up. Its captured audio
+      // already runs on playback time. Scale only the new media interval,
+      // never the accumulated recording or the renderer's delivery delay.
+      if (mediaUs !== undefined && previousMediaUs !== undefined && mediaUs > previousMediaUs && playbackRate > 0) {
+        pts = previousUs + (mediaUs - previousMediaUs) / playbackRate;
+        if (pts > captureUs + 100_000 || pts < captureUs - OPENING_BUFFER_MS * US_PER_MS) pts = captureUs;
       }
+      previousMediaUs = mediaUs;
       previousUs = Math.max(previousUs + US_PER_MS, pts);
-      return previousUs;
+      return Math.round(previousUs);
     },
   };
 }

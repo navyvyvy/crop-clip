@@ -1,4 +1,4 @@
-import { STANDARD_RECORDING_FRAME_RATE, type Settings } from "../shared/types.js";
+import { isFullHdRecordingSize, STANDARD_RECORDING_FRAME_RATE, type Settings } from "../shared/types.js";
 import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
 import { CANVAS_BUFFER_MS, US_PER_MS, US_PER_SECOND } from "./recording_timeline.js";
 import { supportsDirectFrameCapture, type createVideoFrameCapture } from "./frame_capture.js";
@@ -105,7 +105,7 @@ export function canUseSoftwareRecording(video: HTMLVideoElement | null, settings
   // A cold native encoder can discard the first pictures even at standard quality.
   // This small canvas fits the same opening buffer without direct decoder access.
   if (webmFallback && video.videoHeight === 480 && video.videoWidth >= 2 && video.videoWidth <= 854) return true;
-  return video.videoWidth === 1920 && video.videoHeight === 1080
+  return isFullHdRecordingSize(video.videoWidth, video.videoHeight)
     && (settings.videoBitsPerSecond >= MIN_SOFTWARE_RECORDING_BITRATE || (webmFallback && supportsDirectFrameCapture(video)));
 }
 
