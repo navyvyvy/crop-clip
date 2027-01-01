@@ -1,12 +1,28 @@
-import { HIGH_RECORDING_FRAME_RATE, STANDARD_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, WEBM_REPAIR_MIN_GAP_SECONDS, WEBM_REPAIR_MIN_OPENING_SECONDS } from "../shared/types.js";
+import { isRecordingGap } from "../shared/recording_time.js";
+import { HIGH_RECORDING_FRAME_RATE, STANDARD_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, WEBM_REPAIR_MIN_GAP_SECONDS } from "../shared/types.js";
 
 interface VideoGap {
   start: number;
   end: number;
 }
 
+// Require the trailing format row so a timed-out probe cannot produce a partial repair.
+export function readGapProbe(csv: string) {
+  const footer = /^format,([^,\r\n]+)/m.exec(csv);
+  if (!footer) throw new Error("Incomplete recording probe");
+  const origin = Number(footer[1]) || 0;
+  const frames: number[] = [];
+  for (const row of csv.matchAll(/^packet,video,([^,\r\n]+)/gm)) {
+    const time = Number(row[1]) - origin;
+    if (Number.isFinite(time) && time >= 0) frames.push(time);
+  }
+  return { frames, hasAudio: /^stream,audio(?:,|\r?$)/m.test(csv) };
+}
+
 export function findRepairableVideoGaps(timestamps: number[], frameRate: number | undefined, { opening, middle }: { opening: boolean; middle: boolean }): VideoGap[] {
-  const frames = [...new Set(timestamps.filter(time => Number.isFinite(time) && time >= 0))].sort((a, b) => a - b);
+  // The probe owns this array. Only reordered frames need a presentation-order sort.
+  const frames = timestamps;
+  if (frames.some((time, index) => index > 0 && time < frames[index - 1])) frames.sort((a, b) => a - b);
   const frameSeconds = 1 / (frameRate === HIGH_RECORDING_FRAME_RATE ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE);
   const gaps: VideoGap[] = [];
   for (let index = opening ? 0 : 1; index < frames.length; index++) {
@@ -15,7 +31,7 @@ export function findRepairableVideoGaps(timestamps: number[], frameRate: number 
     const gap = next - previous;
     const openingGap = opening && previous < STARTUP_STALL_WINDOW_SECONDS
       && gap >= (previous < STARTUP_SHORT_STALL_WINDOW_SECONDS ? STARTUP_SHORT_STALL_SECONDS : WEBM_REPAIR_MIN_GAP_SECONDS);
-    const middleGap = middle && previous >= WEBM_REPAIR_MIN_OPENING_SECONDS && gap >= WEBM_REPAIR_MIN_GAP_SECONDS;
+    const middleGap = middle && isRecordingGap(previous, gap);
     if ((openingGap || middleGap) && gap <= 2) {
       gaps.push({ start: previous + frameSeconds, end: next });
     }
@@ -46,6 +62,8 @@ export function buildGapRepairAudioFilter(gaps: readonly VideoGap[]): string {
     return `[a${index}]${trim},asetpts=PTS-STARTPTS[audio${index}]`;
   });
   const outputLabels = audio.map((_filter, index) => `[audio${index}]`).join("");
-  return [`[0:a:0]asplit=${audio.length}${inputLabels}`, ...audio,
+  // Keep a positive audio start offset when each trimmed interval is rebased.
+  // Otherwise STARTPTS erases the playback latency measured by the recorder.
+  return [`[0:a:0]aresample=first_pts=0,asplit=${audio.length}${inputLabels}`, ...audio,
     `${outputLabels}concat=n=${audio.length}:v=0:a=1[a]`].join(";");
 }

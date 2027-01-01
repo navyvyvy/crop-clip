@@ -3,9 +3,10 @@ import { fail, ok, UNSUPPORTED_RUNTIME_MESSAGE, type ContentCommand, type Finali
 import { loadAppState, loadRecordingState, saveRecordingState, updateStoredSettings, waitForSettingsWrites } from "../shared/storage.js";
 import { removeEditOutputs } from "../shared/temporary_outputs.js";
 import { getRegionLimit, normalizeRegion, normalizeRegions } from "../shared/normalize.js";
+import * as recordingTime from "../shared/recording_time.js";
 import { MILLISECONDS_PER_SECOND, SECONDS_PER_MINUTE } from "../shared/time_range.js";
 import { ORIGINAL_STREAM_PREFIXES, probeOriginalStream } from "../content/original_stream.js";
-import { RECORDING_MODE, RECORDING_STATUS, STARTUP_TRIM_MIN_SECONDS, STARTUP_TRIM_MAX_SECONDS, type RecordingRecord, type RegionSelection } from "../shared/types.js";
+import { RECORDING_MODE, RECORDING_STATUS, STARTUP_TRIM_MIN_SECONDS, STARTUP_TRIM_MAX_SECONDS, type RecordingRecord, type RecordingState, type RegionSelection, type Settings } from "../shared/types.js";
 const DELETE_AFTER_MINUTES = 10;
 const DELETE_RETRY_MINUTES = 1;
 const DELETE_ALARM_PREFIX = "delete-recording:";
@@ -22,6 +23,59 @@ let resultTabLaunchPromise: Promise<boolean> | null = null;
 let launchedResultTab: { recordingId: string; tabId: number } | undefined;
 const checkpointStores = new Map<string, Promise<void>>();
 const recordingTerminalOperations = new Map<string, Promise<void>>();
+
+// The active capture owns recordingState. Once stopped, each clip owns its
+// checkpoints and delivery state independently, including across worker restarts.
+type FinalizationMetadata = Omit<FinalizeRecordingMessage, "type" | "recordingId" | "endedAt">;
+type PendingSave = {
+  state: RecordingState & { recordingId: string };
+  endedAt: number;
+  settings: Settings;
+  metadata?: FinalizationMetadata;
+  recoveryFailed?: true;
+};
+
+function saveKey(id: string): string {
+  return `saving-recording:${id}`;
+}
+
+async function pendingSave(id: string): Promise<PendingSave | undefined> {
+  const key = saveKey(id);
+  return (await chrome.storage.local.get(key))[key] as PendingSave | undefined;
+}
+
+async function pendingSaves(delivering = false): Promise<PendingSave[]> {
+  const stored = await chrome.storage.local.get(null);
+  // An older job may have recovered while a later download was already in progress.
+  // Acknowledge that download before trying to use the one offscreen document again.
+  const launched = (job: PendingSave) => Number(delivering && (job.state.resultTabId !== undefined
+    || stored[`background-result:${job.state.recordingId}`] === true));
+  return Object.entries(stored).filter(([key]) => key.startsWith(saveKey("")))
+    .map(([, value]) => value as PendingSave).sort((a, b) => launched(b) - launched(a) || a.endedAt - b.endedAt);
+}
+
+async function captureState(id: string): Promise<RecordingState> {
+  const state = await loadRecordingState();
+  if (state.recordingId === id) return state;
+  return (await pendingSave(id))?.state ?? state;
+}
+
+async function persistStoppedCapture(recordingState: RecordingState, id: string, settings: Settings, endedAt: number, metadata?: FinalizationMetadata): Promise<void> {
+  const job: PendingSave = { state: { ...recordingState, recordingId: id }, endedAt, settings, metadata };
+  await chrome.alarms.create(RESULT_TAB_RETRY_ALARM, { delayInMinutes: RESULT_TAB_RETRY_ALARM_DELAY_MINUTES });
+  await chrome.storage.local.set({ [saveKey(id)]: job, recordingState: { status: RECORDING_STATUS.idle } });
+}
+
+async function detachCapture(id: string, tabId: number, endedAt: number, metadata?: FinalizationMetadata): Promise<MessageResponse> {
+  return runRecordingTerminalOperation(id, async () => {
+    const { recordingState, settings } = await loadAppState();
+    if (recordingState.status !== RECORDING_STATUS.recording || recordingState.recordingId !== id || recordingState.tabId !== tabId) {
+      return fail("정지할 녹화를 찾지 못했습니다.");
+    }
+    await persistStoppedCapture(recordingState, id, settings, endedAt, metadata);
+    return ok();
+  });
+}
 
 function sendToTab<T = undefined>(tabId: number, message: unknown): Promise<T | undefined> {
   return new Promise<T | undefined>((resolve, reject) => {
@@ -147,6 +201,7 @@ async function handleRecordingDeletion(recordingId: string): Promise<void> {
   }
   const state = await loadRecordingState();
   if ((state.recordingId === recordingId && state.status !== RECORDING_STATUS.idle)
+    || await pendingSave(recordingId)
     || await findRecordingResultTab(recordingId) !== undefined) {
     await scheduleRecordingDeletion(recordingId);
     return;
@@ -512,6 +567,16 @@ async function cancelRecording(sourceTabId?: number, recordingId?: string): Prom
 }
 
 async function completeRecording(recording: RecordingRecord): Promise<MessageResponse> {
+  const job = await pendingSave(recording.id);
+  if (job) {
+    await putRecording(recording);
+    job.state.status = RECORDING_STATUS.completed;
+    job.state.startedAt = recording.createdAt;
+    await chrome.storage.local.set({ [saveKey(recording.id)]: job });
+    await deleteRecordingChunks(recording.id).catch(() => {});
+    await ensureCompletedRecordingResult();
+    return ok();
+  }
   const { recordingState: previousState } = await loadAppState();
   if (previousState.status === RECORDING_STATUS.completed && previousState.recordingId === recording.id) {
     await ensureCompletedRecordingResult();
@@ -556,11 +621,19 @@ async function deliverBackgroundResult(id: string, url: string, pending: boolean
   await chrome.alarms.create(RESULT_TAB_RETRY_ALARM, { delayInMinutes: RESULT_TAB_RETRY_ALARM_DELAY_MINUTES });
   const [existing] = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT] });
   if (existing) {
-    if (!existing.documentUrl?.startsWith(chrome.runtime.getURL("result/result.html?"))
-      || new URL(existing.documentUrl).searchParams.get("id") !== id) return "failed";
-    const status = await checkBackgroundResult(id);
-    if (status !== "busy") await chrome.offscreen.closeDocument();
-    return status;
+    if (!existing.documentUrl?.startsWith(chrome.runtime.getURL("result/result.html?"))) return "failed";
+    const owner = new URL(existing.documentUrl).searchParams.get("id");
+    if (owner === id) {
+      const status = await checkBackgroundResult(id);
+      if (status !== "busy") await chrome.offscreen.closeDocument();
+      return status;
+    }
+    // Another live job owns the single document. If this job was already attempted,
+    // its document vanished and it needs manual recovery instead of a duplicate download.
+    if (owner && (await pendingSave(owner) || (await loadRecordingState()).recordingId === owner)) {
+      return pending ? "failed" : "busy";
+    }
+    await chrome.offscreen.closeDocument();
   }
 
   // A vanished document may already have saved a file. Never replay it automatically.
@@ -579,8 +652,10 @@ async function deliverBackgroundResult(id: string, url: string, pending: boolean
   }
 }
 
-async function openCompletedRecordingResult(): Promise<boolean> {
-  const { recordingState, settings } = await loadAppState();
+async function openCompletedRecordingResult(job?: PendingSave): Promise<boolean> {
+  const current = await loadAppState();
+  const recordingState = job?.state ?? current.recordingState;
+  const settings = job ? { ...job.settings, autoFocusResult: current.settings.autoFocusResult } : current.settings;
   if (recordingState.status !== RECORDING_STATUS.completed || !recordingState.recordingId) {
     launchedResultTab = undefined;
     await chrome.alarms.clear(RESULT_TAB_RETRY_ALARM);
@@ -591,7 +666,14 @@ async function openCompletedRecordingResult(): Promise<boolean> {
   const autoDownload = settings.enableAutoDownloadRecording ? "&autoDownload=1" : "";
   const keepResultOpen = settings.enableAutoDownloadRecording && settings.autoFocusResult;
   const keepOpen = keepResultOpen ? "&keepOpen=1" : "";
-  const autoSplit = settings.enableAutoSplitRecording ? "&autoSplit=1" : "";
+  const autoSplit = settings.enableAutoSplitRecording ? "&" + new URLSearchParams({
+    autoSplit: "1",
+    autoSplitMode: settings.autoSplitMode,
+    autoSplitAfterSeconds: String(settings.autoSplitAfterSeconds),
+    autoSplitMaxMegabytes: String(settings.autoSplitMaxMegabytes),
+    autoSplitFormat: settings.autoSplitFormat,
+    enableAutoDownloadSplit: settings.enableAutoDownloadSplit ? "1" : "0",
+  }) : "";
   const resultPage = chrome.runtime.getURL("result/result.html");
   const baseUrl = `${resultPage}?id=${encodeURIComponent(recordingState.recordingId)}${source}`;
   let url = `${baseUrl}${autoDownload}${keepOpen}${autoSplit}`;
@@ -607,6 +689,7 @@ async function openCompletedRecordingResult(): Promise<boolean> {
     const pending = (await chrome.storage.local.get(key))[key] === true;
     // Respect an existing job even if the user changes preferences during download.
     if (pending && resultTabId !== undefined) {
+      if (await deliverBackgroundResult(id, url, true) === "busy") return true;
       await finishResultDelivery(id);
       return true;
     }
@@ -630,7 +713,8 @@ async function openCompletedRecordingResult(): Promise<boolean> {
     }
     for (let attempt = 0; resultTabId === undefined && attempt < RESULT_TAB_CREATE_ATTEMPTS; attempt += 1) {
       try {
-        resultTabId = (await chrome.tabs.create({ url, active: settings.autoFocusResult || manualResult })).id;
+        const capturing = job && (recordingStartInFlight || (await loadRecordingState()).status === RECORDING_STATUS.recording);
+        resultTabId = (await chrome.tabs.create({ url, active: !capturing && (settings.autoFocusResult || manualResult) })).id;
       } catch {
         if (attempt + 1 < RESULT_TAB_CREATE_ATTEMPTS) {
           await delay(RESULT_TAB_RETRY_DELAY_MS * (attempt + 1));
@@ -640,6 +724,13 @@ async function openCompletedRecordingResult(): Promise<boolean> {
     if (resultTabId !== undefined) {
       launchedResultTab = { recordingId: recordingState.recordingId, tabId: resultTabId };
       await chrome.storage.session.set({ [getResultTabSessionKey(recordingState.recordingId)]: resultTabId }).catch(() => {});
+      if (job) {
+        if (!settings.enableAutoDownloadRecording || manualResult) await finishResultDelivery(id);
+        else if (job.state.resultTabId !== resultTabId) {
+          await chrome.storage.local.set({ [saveKey(id)]: { ...job, state: { ...job.state, resultTabId } } });
+        }
+        return true;
+      }
       const latestState = await loadRecordingState();
       if (latestState.status === RECORDING_STATUS.completed && latestState.recordingId === recordingState.recordingId) {
         if (settings.enableAutoDownloadRecording && !manualResult) {
@@ -660,18 +751,45 @@ async function openCompletedRecordingResult(): Promise<boolean> {
   return false;
 }
 
-function ensureCompletedRecordingResult(): Promise<boolean> {
-  if (resultTabLaunchPromise) {
-    return resultTabLaunchPromise;
+async function deliverPendingResults(): Promise<boolean> {
+  let delivered = true;
+  if ((await loadRecordingState()).status === RECORDING_STATUS.completed) {
+    delivered = await openCompletedRecordingResult();
   }
+  let waitingForDownload = false;
+  for (const job of await pendingSaves(true)) {
+    const auto = job.settings.enableAutoDownloadRecording
+      || (job.settings.enableAutoSplitRecording && job.settings.enableAutoDownloadSplit);
+    if (auto && waitingForDownload) continue;
+    if (auto && job.state.status === RECORDING_STATUS.recording && !job.recoveryFailed) {
+      waitingForDownload = true;
+    }
+    if (job.state.status !== RECORDING_STATUS.completed) continue;
+    if (!await openCompletedRecordingResult(job)) delivered = false;
+    else if (auto && await pendingSave(job.state.recordingId)) waitingForDownload = true;
+  }
+  if ((await pendingSaves()).length) {
+    await chrome.alarms.create(RESULT_TAB_RETRY_ALARM, { delayInMinutes: RESULT_TAB_RETRY_ALARM_DELAY_MINUTES });
+  }
+  return delivered;
+}
 
-  resultTabLaunchPromise = openCompletedRecordingResult().finally(() => {
-    resultTabLaunchPromise = null;
+function ensureCompletedRecordingResult(): Promise<boolean> {
+  // A completion arriving during another launch needs its own pass.
+  const previous = resultTabLaunchPromise;
+  const next = (previous ?? Promise.resolve()).catch(() => {}).then(deliverPendingResults).finally(() => {
+    if (resultTabLaunchPromise === next) resultTabLaunchPromise = null;
   });
-  return resultTabLaunchPromise;
+  resultTabLaunchPromise = next;
+  return next;
 }
 
 async function finishResultDelivery(recordingId: string): Promise<MessageResponse> {
+  const job = await pendingSave(recordingId);
+  if (job?.state.status === RECORDING_STATUS.completed) {
+    await scheduleRecordingDeletion(recordingId);
+    await chrome.storage.local.remove(saveKey(recordingId));
+  }
   const state = await loadRecordingState();
   if (state.status === RECORDING_STATUS.completed && state.recordingId === recordingId) {
     await saveRecordingState({ status: RECORDING_STATUS.idle });
@@ -693,7 +811,7 @@ function storeRecordingChunk(message: StoreRecordingChunkMessage): Promise<Messa
   const recordingId = message.chunk.recordingId;
   const previousStore = checkpointStores.get(recordingId) ?? Promise.resolve();
   const store = previousStore.catch(() => {}).then(async () => {
-    const state = await loadRecordingState();
+    const state = await captureState(recordingId);
     if (state.status !== RECORDING_STATUS.recording || state.recordingId !== recordingId) {
       return;
     }
@@ -703,7 +821,7 @@ function storeRecordingChunk(message: StoreRecordingChunkMessage): Promise<Messa
       throw new Error("녹화 체크포인트가 비어 있습니다.");
     }
 
-    const latestState = await loadRecordingState();
+    const latestState = await captureState(recordingId);
     if (latestState.status !== RECORDING_STATUS.recording || latestState.recordingId !== recordingId) {
       return;
     }
@@ -723,13 +841,30 @@ function storeRecordingChunk(message: StoreRecordingChunkMessage): Promise<Messa
     });
 }
 
-type FinalizationMetadata = Omit<FinalizeRecordingMessage, "type" | "recordingId" | "endedAt">;
-
 async function finalizeRecordingFromChunksUnlocked(recordingId: string, endedAt: number, recoverPartial = false, metadata: FinalizationMetadata = {}): Promise<MessageResponse<boolean>> {
-  const { startupTrimSeconds, originalStreamEnd, inspectStartup, repairVideoGaps } = metadata;
-  const state = await loadRecordingState();
+  const job = await pendingSave(recordingId);
+  const state = job?.state ?? await loadRecordingState();
   if ((state.status !== RECORDING_STATUS.recording && !(recoverPartial && state.status === RECORDING_STATUS.error)) || state.recordingId !== recordingId) {
     return ok(false);
+  }
+
+  // Persist the final range before touching IndexedDB. A retry might arrive via a
+  // generic error or after restart, without the original FINALIZE_RECORDING payload.
+  const pausedMs = metadata.pausedMs ?? job?.metadata?.pausedMs;
+  const startupTrimSeconds = metadata.startupTrimSeconds ?? job?.metadata?.startupTrimSeconds;
+  const originalStreamEnd = metadata.originalStreamEnd ?? job?.metadata?.originalStreamEnd;
+  const inspectStartup = metadata.inspectStartup ?? job?.metadata?.inspectStartup;
+  const repairVideoGaps = metadata.repairVideoGaps ?? job?.metadata?.repairVideoGaps;
+  if (job) endedAt = job.endedAt;
+  if (!recoverPartial) {
+    const finalMetadata = { pausedMs, startupTrimSeconds, originalStreamEnd, inspectStartup, repairVideoGaps };
+    if (job) {
+      await chrome.storage.local.set({ [saveKey(recordingId)]: { ...job, metadata: finalMetadata } });
+    } else {
+      // A lost stop request should not tie a finished capture to the global lock.
+      const { settings } = await loadAppState();
+      await persistStoppedCapture(state, recordingId, settings, endedAt, finalMetadata);
+    }
   }
 
   // A failed last write must not hide earlier committed checkpoints from recovery.
@@ -760,11 +895,19 @@ async function finalizeRecordingFromChunksUnlocked(recordingId: string, endedAt:
     return fail("녹화 데이터가 비어 있습니다.");
   }
 
-  const lastCapturedAt = chunks.at(-1)?.capturedAt;
+  const lastChunk = chunks.at(-1)!;
+  const lastCapturedAt = lastChunk.capturedAt;
   const actualEndedAt = getFinalRecordingEndedAt(first.createdAt, endedAt, lastCapturedAt);
   const originalStreamStart = state.mode === RECORDING_MODE.full && first.extension === "mp4"
     && typeof first.originalStreamStart === "number" && Number.isFinite(first.originalStreamStart) && first.originalStreamStart >= 0
     ? first.originalStreamStart : undefined;
+  // On disconnect, playback may be ahead of the last fully committed fragment.
+  const savedThrough = lastChunk.originalSavedThrough;
+  const confirmedOriginalEnd = originalStreamStart !== undefined && typeof originalStreamEnd === "number"
+    && Number.isFinite(originalStreamEnd) && originalStreamEnd > originalStreamStart
+    ? savedThrough !== undefined && Number.isFinite(savedThrough) && savedThrough > originalStreamStart
+      ? Math.min(originalStreamEnd, savedThrough) : originalStreamEnd
+    : undefined;
   await putPart({
     id: `${recordingId}:part:001`,
     recordingId,
@@ -779,19 +922,25 @@ async function finalizeRecordingFromChunksUnlocked(recordingId: string, endedAt:
     videoBitsPerSecond: originalStreamStart === undefined ? first.videoBitsPerSecond : undefined,
     inspectStartup: state.mode === RECORDING_MODE.full && originalStreamStart === undefined
       && (first.inspectStartup === true || inspectStartup === true) ? true : undefined,
-    repairVideoGaps: first.extension === "webm" && (repairVideoGaps === true || chunks.some(chunk => chunk.repairVideoGaps === true))
+    repairVideoGaps: originalStreamStart === undefined && (repairVideoGaps === true || chunks.some(chunk => chunk.repairVideoGaps === true))
       ? true : undefined,
     startupTrimSeconds: state.mode === RECORDING_MODE.full && typeof startupTrimSeconds === "number"
       && startupTrimSeconds >= STARTUP_TRIM_MIN_SECONDS && startupTrimSeconds <= STARTUP_TRIM_MAX_SECONDS ? startupTrimSeconds : undefined,
     originalStreamStart,
     captureMethod: originalStreamStart !== undefined ? "original"
       : state.mode === RECORDING_MODE.full && first.originalStreamFallback === true ? "screen" : undefined,
-    originalStreamEnd: originalStreamStart !== undefined && typeof originalStreamEnd === "number" && Number.isFinite(originalStreamEnd)
-      && originalStreamEnd > originalStreamStart ? originalStreamEnd : undefined,
+    originalStreamEnd: confirmedOriginalEnd,
   });
 
+  // Match the pause total to the saved prefix, including a zero before the first pause.
+  const savedPause = actualEndedAt < endedAt ? lastChunk.pausedMs ?? pausedMs : pausedMs ?? lastChunk.pausedMs;
+  const activeDurationMs = originalStreamStart !== undefined && confirmedOriginalEnd !== undefined
+    ? recordingTime.originalDurationMs(originalStreamStart, confirmedOriginalEnd)
+    : savedPause !== undefined && Number.isFinite(savedPause) && savedPause >= 0
+      ? recordingTime.screenDurationMs(first.createdAt, actualEndedAt, savedPause) : undefined;
   const response = await completeRecording({
     id: recordingId,
+    activeDurationMs,
     createdAt: first.createdAt,
     endedAt: actualEndedAt,
     totalSize: blob.size,
@@ -815,7 +964,7 @@ async function recoverRecording(recordingId: string, endedAt: number): Promise<b
         // A late checkpoint or a transient IndexedDB failure may succeed on retry.
       }
 
-      const state = await loadRecordingState();
+      const state = await captureState(recordingId);
       if (state.status === RECORDING_STATUS.completed && state.recordingId === recordingId) {
         return true;
       }
@@ -829,7 +978,14 @@ async function recoverRecording(recordingId: string, endedAt: number): Promise<b
     }
 
     // Preserve checkpoints if storage is still unavailable; retry on restart or next start.
-    await markRecordingErrorIfCurrent(recordingId);
+    const job = await pendingSave(recordingId);
+    if (job?.state.status === RECORDING_STATUS.recording) {
+      // Retain recoverable checkpoints, but don't block every subsequent download.
+      await chrome.storage.local.set({ [saveKey(recordingId)]: { ...job, recoveryFailed: true } });
+      await ensureCompletedRecordingResult();
+    } else {
+      await markRecordingErrorIfCurrent(recordingId);
+    }
     return false;
   });
 }
@@ -852,6 +1008,14 @@ async function recoverRecordingAfterTabExit(tabId: number): Promise<void> {
 
 async function finishResultAfterTabExit(tabId: number): Promise<void> {
   await resultTabLaunchPromise?.catch(() => {});
+  let released = false;
+  for (const { state } of await pendingSaves()) {
+    if (state.status === RECORDING_STATUS.completed && (await getLaunchedResultTabId(state.recordingId) ?? state.resultTabId) === tabId) {
+      await finishResultDelivery(state.recordingId);
+      released = true;
+    }
+  }
+  if (released) await ensureCompletedRecordingResult();
   const state = await loadRecordingState();
   if (state.status !== RECORDING_STATUS.completed || !state.recordingId) return;
   const knownTabId = await getLaunchedResultTabId(state.recordingId) ?? state.resultTabId;
@@ -860,8 +1024,32 @@ async function finishResultAfterTabExit(tabId: number): Promise<void> {
   }
 }
 
+async function resumePendingSaves(): Promise<void> {
+  const jobs = await pendingSaves();
+  if (jobs.length) await chrome.alarms.create(RESULT_TAB_RETRY_ALARM, { delayInMinutes: RESULT_TAB_RETRY_ALARM_DELAY_MINUTES });
+  for (const { state, endedAt } of jobs) {
+    if (state.status !== RECORDING_STATUS.recording) continue;
+    const id = state.recordingId;
+    const owner = state.tabId !== undefined && await sendToTab<MessageResponse<boolean>>(state.tabId, {
+      type: "HAS_DIRECT_RECORDING", recordingId: id,
+    }).catch(() => undefined);
+    if (owner && owner.ok && owner.data) continue;
+    if (await recoverRecording(id, endedAt)) continue;
+    // Only unplayable partial first blobs may expire. Keep all recoverable data.
+    await runRecordingTerminalOperation(id, async () => {
+      if ((await pendingSave(id))?.state.status !== RECORDING_STATUS.recording) return;
+      const chunks = await getChunksByRecordingId(id);
+      if (chunks.some(chunk => chunk.completesBlob !== false)) return;
+      await scheduleRecordingDeletion(id);
+      await chrome.storage.local.remove(saveKey(id));
+    });
+  }
+  await ensureCompletedRecordingResult();
+}
+
 async function recoverInterruptedRecording(): Promise<void> {
   const state = await loadRecordingState();
+  if ((await pendingSaves()).length) await resumePendingSaves();
   if (state.status === RECORDING_STATUS.completed) {
     await ensureCompletedRecordingResult();
     return;
@@ -870,6 +1058,15 @@ async function recoverInterruptedRecording(): Promise<void> {
     return;
   }
 
+  if (state.status === RECORDING_STATUS.recording && state.tabId !== undefined) {
+    if (recordingStartInFlight) return;
+    const owner = await sendToTab<MessageResponse<boolean>>(state.tabId, {
+      type: "HAS_DIRECT_RECORDING", recordingId: state.recordingId,
+    }).catch(() => undefined);
+    if (owner?.ok && owner.data) return;
+  }
+  const current = await loadRecordingState();
+  if (current.recordingId !== state.recordingId || current.status !== state.status) return;
   await recoverRecording(state.recordingId, Date.now());
 }
 
@@ -883,7 +1080,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RESULT_TAB_RETRY_ALARM) {
-    void ensureCompletedRecordingResult().catch(() => {});
+    void resumePendingSaves().catch(() => {});
     return;
   }
   if (!alarm.name.startsWith(DELETE_ALARM_PREFIX)) {
@@ -993,6 +1190,12 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       return;
     }
 
+    if (message.type === "RECORDING_STOPPING") {
+      sendResponse(typeof sourceTab?.id === "number" && Number.isFinite(message.endedAt)
+        ? await detachCapture(message.recordingId, sourceTab.id, message.endedAt, message.metadata) : fail("녹화 탭을 확인하지 못했습니다."));
+      return;
+    }
+
     if (message.type === "RECORDING_STARTED") {
       if (typeof sourceTab?.id === "number" && typeof message.recordingId === "string"
         && Number.isFinite(message.startedAt) && message.startedAt > 0) {
@@ -1024,21 +1227,26 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     if (message.type === "AUTO_DOWNLOAD_HANDLED") {
-      sendResponse(await finishResultDelivery(message.recordingId));
+      // Do not let a late result-tab write recreate an already acknowledged job.
+      await resultTabLaunchPromise?.catch(() => {});
+      const response = await finishResultDelivery(message.recordingId);
+      sendResponse(response);
+      await ensureCompletedRecordingResult();
       return;
     }
 
     if (message.type === "BACKGROUND_RESULT") {
       const url = new URL(sender.url ?? "about:blank");
       const page = new URL(chrome.runtime.getURL("result/result.html"));
-      const state = await loadRecordingState();
+      const job = await pendingSave(message.recordingId);
+      const state = job?.state ?? await loadRecordingState();
       if (sender.tab || url.origin !== page.origin || url.pathname !== page.pathname || url.searchParams.get("background") !== "1"
         || url.searchParams.get("id") !== message.recordingId || state.status !== RECORDING_STATUS.completed || state.recordingId !== message.recordingId) {
         sendResponse(fail("백그라운드 저장 요청을 확인하지 못했습니다."));
         return;
       }
       if (message.action === "settings") {
-        sendResponse(ok((await loadAppState()).settings));
+        sendResponse(ok(job?.settings ?? (await loadAppState()).settings));
       } else if (message.action === "download") {
         if (!message.url.startsWith(`blob:${page.origin}/`)) {
           sendResponse(fail("다운로드 주소가 올바르지 않습니다."));

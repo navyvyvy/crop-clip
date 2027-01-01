@@ -12,6 +12,8 @@ export const ORIGINAL_STREAM_PREFIXES = [
   `http://${SLIGHT_SLIT_HOST}/`,
   CONNECTOR_STREAM_PREFIX,
 ];
+type SaveFragment = (blob: Blob, savedThrough: number) => Promise<void>;
+
 const FETCH_TIMEOUT_MS = 4_000;
 const STOP_FRAGMENT_TIMEOUT_MS = 3_000;
 const POLL_MS = 700;
@@ -403,7 +405,7 @@ export async function openOriginalStream(url: URL, startSeconds: number, signal:
     stop() {
       stopTimer ??= setTimeout(() => stopDeadline.abort(), STOP_FRAGMENT_TIMEOUT_MS);
     },
-    async record(onChunk: (blob: Blob) => Promise<void>, getPosition: () => number, getEnd: () => number | undefined): Promise<number> {
+    async record(onChunk: SaveFragment, getPosition: () => number, getEnd: () => number | undefined): Promise<number> {
       try {
         return await recordFragments(onChunk, getPosition, getEnd);
       } catch (error) {
@@ -417,11 +419,11 @@ export async function openOriginalStream(url: URL, startSeconds: number, signal:
     },
   };
 
-  async function recordFragments(onChunk: (blob: Blob) => Promise<void>, getPosition: () => number, getEnd: () => number | undefined): Promise<number> {
+  async function recordFragments(onChunk: SaveFragment, getPosition: () => number, getEnd: () => number | undefined): Promise<number> {
     if (!firstChunk) throw new OriginalStreamError("원본 녹화가 이미 시작되었습니다.");
     const chunk = firstChunk;
     firstChunk = undefined;
-    await onChunk(chunk);
+    await onChunk(chunk, savedThrough);
     let current = playlist;
     let lastProgress = performance.now();
     while (!requestSignal.aborted) {
@@ -447,8 +449,9 @@ export async function openOriginalStream(url: URL, startSeconds: number, signal:
       if (cached) last = undefined;
       const start = cached ? tail.start : await readFragmentStart(fragment, track);
       if (Math.abs(start - savedThrough) > TIMELINE_TOLERANCE_SECONDS) throw new Error("원본 방송 조각이 연속되지 않습니다.");
-      await onChunk(new Blob([fragment], { type: "video/mp4" }));
-      savedThrough = start + segment.duration;
+      const fragmentEnd = start + segment.duration;
+      await onChunk(new Blob([fragment], { type: "video/mp4" }), fragmentEnd);
+      savedThrough = fragmentEnd;
       next++;
       lastProgress = performance.now();
     }

@@ -3,6 +3,112 @@ import { chromium } from '@playwright/test';
 import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
+for (const failFirst of [false, true]) test(failFirst
+  ? 'a failed background save keeps its clip while the next capture continues'
+  : 'successive captures keep their own checkpoints and download in order', async ({ extension }, testInfo) => {
+  test.setTimeout(100_000);
+  const { context, worker, page } = extension;
+  await prepareVideo(page);
+  const downloadPath = testInfo.outputPath('successive');
+  await mkdir(downloadPath, { recursive: true });
+  const session = await context.newCDPSession(page);
+  await session.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath });
+  const state = () => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState);
+  const jobs = () => worker.evaluate(async () => Object.keys(await chrome.storage.local.get(null)).filter(k => k.startsWith('saving-recording:')));
+  const downloads = () => worker.evaluate(() => chrome.downloads.search({ state: 'complete', orderBy: ['startTime'] }));
+  await worker.evaluate(async fail => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, enableAutoDownloadRecording: true, autoFocusResult: false, outputFormat: 'webm' } });
+    const download = chrome.downloads.download.bind(chrome.downloads);
+    chrome.downloads.download = async options => {
+      chrome.downloads.download = download;
+      await new Promise(resolve => { globalThis.releaseFirst = resolve; });
+      if (fail) throw Error('test download failure');
+      return download(options);
+    };
+    const [tab] = await chrome.tabs.query({ url: 'https://chzzk.naver.com/extension-test' });
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      chrome.runtime.sendMessage = (message, ...args) => {
+        if (message.type !== 'STORE_RECORDING_CHUNK') return send(message, ...args);
+        chrome.runtime.sendMessage = send;
+        document.documentElement.dataset.firstChunk = 'waiting';
+        document.addEventListener('release-first-chunk', () => send(message, ...args), { once: true });
+      };
+    } });
+  }, failFirst);
+  const record = async () => {
+    await page.keyboard.press('e');
+    await expect.poll(async () => (await state())?.startedAt ?? 0).toBeGreaterThan(0);
+    return state();
+  };
+  const first = await record();
+  await expect(page.locator('html')).toHaveAttribute('data-first-chunk', 'waiting');
+  await page.waitForTimeout(600);
+  await page.keyboard.press('e');
+  await expect.poll(async () => (await state()).status).toBe('idle');
+  expect(await jobs()).toContain('saving-recording:' + first.recordingId);
+  const second = await record();
+  expect(second.recordingId).not.toBe(first.recordingId);
+  await page.evaluate(() => document.dispatchEvent(new Event('release-first-chunk')));
+  await expect.poll(() => worker.evaluate(() => !!globalThis.releaseFirst), { timeout: 25_000 }).toBe(true);
+  expect(await state()).toEqual(second);
+  await expect(page.locator('#crop-clip-chzzk-record-time')).toHaveText(/00:0[1-9]|00:[1-9]/);
+  let active = second;
+  if (!failFirst) {
+    await page.keyboard.press('e');
+    await expect.poll(async () => (await state()).status).toBe('idle');
+    await expect.poll(() => jobs()).toHaveLength(2);
+    active = await record();
+    expect(active.recordingId).not.toBe(second.recordingId);
+  }
+  const opened = failFirst ? context.waitForEvent('page') : undefined;
+  await worker.evaluate(() => globalThis.releaseFirst());
+  const readInfo = async (tab, id) => tab.evaluate(async id => {
+    const { getPartsByRecordingId, getRecording } = await import('/shared/idb.js');
+    const [part] = await getPartsByRecordingId(id);
+    const record = await getRecording(id);
+    return { id: part.recordingId, createdAt: record.createdAt, duration: record.endedAt - record.createdAt,
+      hash: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await part.blob.arrayBuffer()))) };
+  }, id);
+  await expect.poll(() => jobs(), { timeout: 35_000 }).toHaveLength(0);
+  expect(await state()).toEqual(active);
+  expect(await worker.evaluate(async () => (await chrome.tabs.query({ active: true }))[0].url)).toBe(page.url());
+  if (failFirst) {
+    const result = await opened;
+    await expect(result.locator('#download-current-button')).toBeEnabled();
+    expect(new URL(result.url()).searchParams.get('id')).toBe(first.recordingId);
+    await expect.poll(() => result.locator('#preview-video').evaluate(v => v.videoWidth)).toBe(640);
+    expect(await readInfo(result, first.recordingId)).toMatchObject({ createdAt: first.startedAt });
+    const download = result.waitForEvent('download');
+    await result.locator('#download-current-button').click();
+    const retry = await download;
+    await expect.poll(async () => (await downloads()).length).toBe(1);
+    const bytes = await readFile(path.join(downloadPath, retry.suggestedFilename()));
+    const { createHash } = await import('node:crypto');
+    expect(Array.from(createHash('sha256').update(bytes).digest())).toEqual((await readInfo(result, first.recordingId)).hash);
+    await result.close();
+  } else {
+    const files = await downloads();
+    expect(files).toHaveLength(2);
+    const tab = await context.newPage();
+    await tab.goto('chrome-extension://' + new URL(worker.url()).host + '/popup/popup.html');
+    const { createHash } = await import('node:crypto');
+    for (const [index, capture] of [first, second].entries()) {
+      const info = await readInfo(tab, capture.recordingId);
+      expect(info).toMatchObject({ id: capture.recordingId, createdAt: capture.startedAt });
+      expect(info.duration).toBeGreaterThan(1000);
+      const data = await readFile(files[index].filename);
+      expect(Array.from(createHash('sha256').update(data).digest())).toEqual(info.hash);
+    }
+    await tab.close();
+  }
+  await page.bringToFront();
+  expect(await state()).toEqual(active);
+  await page.keyboard.press('c');
+  await expect.poll(async () => (await state()).status).toBe('idle');
+});
+
 for (const format of ['webm', 'mp4']) {
   test(`${format} stop releases capture immediately while messages and storage are delayed`, async ({ extension }) => {
     test.setTimeout(120_000);
@@ -240,6 +346,8 @@ test('recording timers wait for capture and keep size visible after original fal
     } });
     const [tab] = await chrome.tabs.query({ url: 'https://chzzk.naver.com/live/timing-fixture' });
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+      // Exercise delayed MediaRecorder startup even on devices with a compatible HD decoder.
+      globalThis.MediaStreamTrackProcessor = undefined;
       const Recorder = MediaRecorder;
       window.MediaRecorder = class extends Recorder {
         constructor(stream, options) {
@@ -312,7 +420,7 @@ test('recording timers wait for capture and keep size visible after original fal
     globalThis.failOriginalProbe();
   });
   const feedback = page.locator('#crop-clip-seek-feedback');
-  await expect(feedback).toHaveText('원본을 찾지 못해 화면 녹화 중입니다 · WebM');
+  await expect(feedback).toHaveText('원본을 찾지 못해 화면으로 저장합니다 · WebM');
   await expect(page.locator('html')).toHaveAttribute('data-screen-recorders', '1');
   await expect(page.locator('html')).toHaveAttribute('data-fallback-video-bitrate', '8500000/8500000');
   expect(await worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.startedAt)).toBe(startedAt);
@@ -1322,7 +1430,9 @@ test('automatic download respects the result tab preference and does not repeat 
     }
     await expect.poll(async () => (await readState()).status, { timeout: 35_000 }).toBe('idle');
     const expectedCount = index + 1;
-    expect(await downloads()).toHaveLength(expectedCount);
+    await expect.poll(async () => (await downloads()).length, { timeout: 35_000 }).toBe(expectedCount);
+    await expect.poll(() => worker.evaluate(async () => Object.keys(await chrome.storage.local.get(null))
+      .filter(key => key.startsWith('saving-recording:')).length), { timeout: 35_000 }).toBe(0);
     if (!keepOpen) {
       expect(await worker.evaluate(() => globalThis.testAutomaticTabs)).toBe(0);
       expect(await worker.evaluate(() => globalThis.backgroundDownloadFilename)).toMatch(/\.webm$/);

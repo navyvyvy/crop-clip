@@ -1,8 +1,16 @@
 import { AudioSample, AudioSampleSource, EncodedPacket, EncodedVideoPacketSource, MkvOutputFormat, Mp4OutputFormat, NullTarget, Output, Quality } from "mediabunny";
 
+import { isRecordingGap } from "../shared/recording_time.js";
+import { STANDARD_RECORDING_FRAME_RATE } from "../shared/types.js";
+import { createRecordingTimeline, US_PER_SECOND } from "./recording_timeline.js";
+
+const FRAME_DURATION_US = Math.round(US_PER_SECOND / STANDARD_RECORDING_FRAME_RATE);
+
 type SourceTracks = { video: ReadableStream<VideoFrame>; audio?: ReadableStream<AudioData> };
 type WorkerCommand = { type: "prepare"; width: number; height: number; format: "webm" | "mp4"; bitrate: number; hasAudio: boolean }
-  | { type: "start"; tracks: SourceTracks }
+  | { type: "start"; captureStartedAt: number; audioDelayUs?: number; tracks: SourceTracks }
+  | { type: "pause" }
+  | { type: "resume"; at: number; elapsedMs: number }
   | { type: "stop" };
 
 let videoEncoder: VideoEncoder;
@@ -16,8 +24,8 @@ let descriptor: VideoDecoderConfig | undefined;
 let ready = false;
 let started = false;
 let stopping = false;
-let lastKeyFrame = -1_000_000;
-let captureStarted = 0;
+let lastKeyFrame = -US_PER_SECOND;
+let timeline: ReturnType<typeof createRecordingTimeline>;
 let mimeType = "";
 let fragments: BlobPart[] = [];
 const copyBuffers: Uint8Array<ArrayBuffer>[] = [];
@@ -58,9 +66,11 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
     audioSource = new AudioSampleSource({ codec: audioCodec, quality: new Quality({ bitrate: 128_000 }) });
     recording.addAudioTrack(audioSource);
   }
-  const config: VideoEncoderConfig = { codec: "avc1.420028", width, height, bitrate, framerate: 30,
+  const config: VideoEncoderConfig = { codec: "avc1.420028", width, height, bitrate, framerate: STANDARD_RECORDING_FRAME_RATE,
     hardwareAcceleration: "prefer-software", bitrateMode: "constant", latencyMode: "quality", avc: { format: "avc" } };
   if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("이 환경에서는 소프트웨어 H.264 녹화를 지원하지 않습니다.");
+  let previousVideoUs = 0;
+  let gapReported = false;
   videoEncoder = new VideoEncoder({ output(chunk, metadata) {
     descriptor = metadata?.decoderConfig ?? descriptor;
     if (!ready) return;
@@ -68,6 +78,12 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
       started = true;
       postMessage({ type: "started", mimeType });
     }
+    // An encoder can drop frames after the player has already drawn them.
+    if (!gapReported && isRecordingGap(previousVideoUs / US_PER_SECOND, (chunk.timestamp - previousVideoUs) / US_PER_SECOND)) {
+      gapReported = true;
+      postMessage({ type: "gap" });
+    }
+    previousVideoUs = chunk.timestamp;
     const packet = EncodedPacket.fromEncodedChunk(chunk);
     const decoderConfig = descriptor;
     packets = packets.then(() => videoSource.add(packet, { decoderConfig }));
@@ -76,7 +92,7 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
   videoEncoder.configure(config);
   const blank = new Uint8Array(width * height * 3 / 2);
   blank.fill(128, width * height);
-  const frame = new VideoFrame(blank, { format: "NV12", codedWidth: width, codedHeight: height, timestamp: 0, duration: 33_333 });
+  const frame = new VideoFrame(blank, { format: "NV12", codedWidth: width, codedHeight: height, timestamp: 0, duration: FRAME_DURATION_US });
   try {
     videoEncoder.encode(frame, { keyFrame: true });
   } finally {
@@ -88,20 +104,38 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
   postMessage({ type: "ready" });
 }
 
-function captureOffset(timestamp: number): number {
-  return Math.round((performance.now() - captureStarted) * 1000) - timestamp;
+async function encodeFrame(frame: VideoFrame): Promise<void> {
+  try {
+    while (videoEncoder.encodeQueueSize >= 4) {
+      await new Promise<void>(resolve => videoEncoder.addEventListener("dequeue", () => resolve(), { once: true }));
+    }
+    const keyFrame = frame.timestamp - lastKeyFrame >= US_PER_SECOND;
+    if (keyFrame) lastKeyFrame = frame.timestamp;
+    videoEncoder.encode(frame, { keyFrame });
+  } finally {
+    frame.close();
+  }
 }
 
 async function encodeVideo(): Promise<void> {
   if (!videoReader) return;
-  let offset: number | undefined;
   let writing = Promise.resolve();
   const pending: Promise<void>[] = [];
   while (!stopping) {
     const { value: frame, done } = await videoReader.read();
     if (done) break;
     if (stopping) { frame.close(); break; }
-    offset ??= captureOffset(frame.timestamp);
+    const timestamp = timeline.video(frame.timestamp);
+    if (timestamp === undefined) { frame.close(); continue; }
+    if (frame.format === "NV12" || frame.format === "I420") {
+      try {
+        await writing;
+        await encodeFrame(new VideoFrame(frame, { timestamp, duration: FRAME_DURATION_US }));
+      } finally {
+        frame.close();
+      }
+      continue;
+    }
     const format = frame.format ?? "RGBA";
     const options = frame.format ? {} : { format };
     const size = frame.allocationSize(options);
@@ -109,8 +143,7 @@ async function encodeVideo(): Promise<void> {
     const bytes = spare?.byteLength === size ? spare : new Uint8Array(size);
     const rect = frame.visibleRect;
     if (!rect) { frame.close(); throw new Error("녹화 프레임의 크기를 읽지 못했습니다."); }
-    const timestamp = frame.timestamp + offset;
-    const duration = frame.duration ?? 33_333;
+    const duration = frame.duration ?? FRAME_DURATION_US;
     const colorSpace = frame.colorSpace.toJSON();
     const copied = frame.copyTo(bytes, options).then(layout => ({ format, layout, timestamp,
       codedWidth: rect.width, codedHeight: rect.height, duration, colorSpace,
@@ -118,18 +151,9 @@ async function encodeVideo(): Promise<void> {
     void copied.catch(() => {});
     writing = writing.then(async () => {
       const init = await copied;
-      while (videoEncoder.encodeQueueSize >= 4) {
-        await new Promise<void>(resolve => videoEncoder.addEventListener("dequeue", () => resolve(), { once: true }));
-      }
       const frame = new VideoFrame(bytes, init);
       copyBuffers.push(bytes);
-      try {
-        const keyFrame = timestamp - lastKeyFrame >= 1_000_000;
-        if (keyFrame) lastKeyFrame = timestamp;
-        videoEncoder.encode(frame, { keyFrame });
-      } finally {
-        frame.close();
-      }
+      await encodeFrame(frame);
     });
     void writing.catch(reportError);
     pending.push(writing);
@@ -138,17 +162,18 @@ async function encodeVideo(): Promise<void> {
   await writing;
 }
 
-async function encodeAudio(): Promise<void> {
+async function encodeAudio(audioDelayUs = 0): Promise<void> {
   if (!audioReader || !audioSource) return;
-  let offset: number | undefined;
   while (!stopping) {
     const { value: data, done } = await audioReader.read();
     if (done) break;
     const sample = new AudioSample(data);
     try {
       if (stopping) break;
-      offset ??= captureOffset(data.timestamp);
-      sample.setTimestamp((data.timestamp + offset) / 1_000_000);
+      const timestamp = timeline.audio(data.timestamp, data.duration);
+      if (timestamp === undefined) continue;
+      // Device latency changes the output only, never the next segment's clock.
+      sample.setTimestamp((timestamp + audioDelayUs) / US_PER_SECOND);
       await audioSource.add(sample);
     } finally {
       sample.close();
@@ -173,11 +198,13 @@ addEventListener("message", (event: MessageEvent<WorkerCommand>) => {
   const command = event.data;
   if (command.type === "prepare") void prepare(command).catch(reportError);
   else if (command.type === "stop") void stop().catch(reportError);
+  else if (command.type === "pause") timeline.pause();
+  else if (command.type === "resume") timeline.resume(command.at, command.elapsedMs);
   else {
-    captureStarted = performance.now();
+    timeline = createRecordingTimeline(command.captureStartedAt);
     videoReader = command.tracks.video.getReader();
     audioReader = command.tracks.audio?.getReader();
-    capture = Promise.all([encodeVideo(), encodeAudio()]).then(() => {});
+    capture = Promise.all([encodeVideo(), encodeAudio(command.audioDelayUs)]).then(() => {});
     void capture.catch(reportError);
   }
 });

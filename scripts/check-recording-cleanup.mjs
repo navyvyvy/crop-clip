@@ -1,3 +1,4 @@
+import * as recordingTime from "../dist/shared/recording_time.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import ts from "typescript";
@@ -17,19 +18,27 @@ const text = ["region_selector.ts", "recording_controller.ts", "player_capture.t
 const file = ts.createSourceFile("region_selector.ts", text, ts.ScriptTarget.Latest, true);
 const functions = [];
 const startupFunctions = [];
+const lifecycleFunctions = [];
+const lifecycleNames = new Set([
+  "createRecordingSession", "getRecordingElapsedMs", "watchDirectRecordingSource", "stopDirectRecordingAfterSourceChange",
+  "stopDirectRecording", "stopAndSaveRecording", "beginRecordingHandoff", "requestDirectPartStop", "releaseDirectRecordingCapture",
+  "releaseDirectRecordingRecorder", "cleanupDirectRecordingSession", "finishDirectRecording", "finalizeDirectRecording",
+  "recordingMetadata", "failDirectRecordingSession", "cancelDirectRecordingSession", "abortDirectRecordingSession", "ignoreRecordingRejection",
+]);
 let drawFrameSource;
 let borderControlsSource;
 let toggleRecordingSource;
 let runRecordingCommandSource;
 let selectDirectMimeTypeSource;
 function visit(node) {
+  if (ts.isFunctionDeclaration(node) && lifecycleNames.has(node.name?.text)) lifecycleFunctions.push(node.getText(file));
   if (ts.isFunctionDeclaration(node) && node.name?.text === "runRecordingCommand") runRecordingCommandSource = node.getText(file);
   if (ts.isFunctionDeclaration(node) && node.name?.text === "selectDirectMimeType") selectDirectMimeTypeSource = node.getText(file);
   if (ts.isFunctionDeclaration(node) && node.name?.text === "toggleRecording") toggleRecordingSource = node.getText(file);
   if (ts.isFunctionDeclaration(node) && node.name?.text === "attachBorderControls") borderControlsSource = node.getText(file);
-  if (ts.isFunctionDeclaration(node) && ["startDirectRecording", "startScreenRecording", "syncStartedRecording", "createRecordingSession", "prepareDirectRecordingEncoder", "requiresHardwareDiscovery", "checkDirectRecordingEncoder", "ignoreRecordingRejection", "releaseDirectRecordingCapture", "stopRecordingStream"].includes(node.name?.text)) startupFunctions.push(node.getText(file));
+  if (ts.isFunctionDeclaration(node) && ["startDirectRecording", "startScreenRecording", "syncStartedRecording", "createRecordingSession", "prepareDirectRecordingEncoder", "requiresHardwareDiscovery", "checkDirectRecordingEncoder", "ignoreRecordingRejection", "releaseDirectRecordingCapture", "stopRecordingStream", "cancelDirectRecordingSession", "abortDirectRecordingSession", "requestDirectPartStop", "releaseDirectRecordingRecorder", "cleanupDirectRecordingSession"].includes(node.name?.text)) startupFunctions.push(node.getText(file));
   if (ts.isVariableDeclaration(node) && node.name.getText(file) === "drawFrame") drawFrameSource = node.initializer.getText(file);
-  if (ts.isFunctionDeclaration(node) && ["getVideoStream", "handleDetachedPlayer", "stopDirectRecordingForUnload", "stopDirectRecordingAfterSourceChange", "stopRegionLayoutWatch", "stopRecordingStream", "releaseDirectRecordingCapture", "releaseDirectRecordingRecorder", "cleanupDirectRecordingSession", "startDirectPart", "finalizeDirectRecording", "cancelDirectRecordingSession", "abortDirectRecordingSession", "failDirectRecordingSession", "finishDirectRecording", "requestDirectPartStop"].includes(node.name?.text)) {
+  if (ts.isFunctionDeclaration(node) && ["getVideoStream", "handleDetachedPlayer", "stopDirectRecordingForUnload", "stopDirectRecordingAfterSourceChange", "stopRegionLayoutWatch", "stopRecordingStream", "releaseDirectRecordingCapture", "releaseDirectRecordingRecorder", "cleanupDirectRecordingSession", "startDirectPart", "finalizeDirectRecording", "recordingMetadata", "cancelDirectRecordingSession", "abortDirectRecordingSession", "failDirectRecordingSession", "finishDirectRecording", "requestDirectPartStop"].includes(node.name?.text)) {
     functions.push(node.getText(file));
   }
   ts.forEachChild(node, visit);
@@ -74,7 +83,7 @@ for (const cancelRequested of [false, true]) {
   else assert.throws(() => stopPart(session), /stop failed/, 'normal stop failures must still reach recovery');
   assert.equal(session.releases, 1, 'stop errors must still release capture');
 }
-const { cleanup, cancel, getVideoStream, startDirectPart, messages, observers, detachTimers, layoutWatch } = new Function("MediaStream", `
+const { cleanup, cancel, getVideoStream, startDirectPart, messages, observers, detachTimers, layoutWatch } = new Function("recordingTime", "MediaStream", `
   let directSession = null;
   let regionLayoutVideo = null, regionLayoutObserver = null, regionLayoutSyncFrame = null;
   const layoutWatch = { disconnected: false, get video() { return regionLayoutVideo; },
@@ -109,7 +118,7 @@ const { cleanup, cancel, getVideoStream, startDirectPart, messages, observers, d
   const sendCheckpointMessage = sendRuntimeMessage;
   ${ts.transpile(functions.join("\n"), { target: ts.ScriptTarget.ES2022 })}
   return { cleanup: cleanupDirectRecordingSession, cancel: cancelDirectRecordingSession, getVideoStream: video => getVideoStream(video, handleDetachedPlayer), startDirectPart, messages, observers, detachTimers, layoutWatch };
-`)(Stream);
+`)(recordingTime, Stream);
 function track(kind = "video") { return { kind, enabled: true, readyState: "live", clone() { return track(this.kind); }, stop() { this.readyState = "ended"; } }; }
 function Stream(tracks) { return new FakeStream(tracks); }
 class FakeStream extends EventTarget {
@@ -299,6 +308,115 @@ for (const failure of ["encoder", "storage", "finalize-response", "finalize-reje
 }
 console.log("recording error cleanup checks passed");
 
+// Use the real session, stop, detach and finish handlers with a controlled clock.
+const createLifecycle = new Function("recordingTime", "sendRuntimeMessage", `
+  let directSession = null, now = 1000;
+  const Date = { now: () => now };
+  const MILLISECONDS_PER_SECOND = 1000, MAX_ORIGINAL_STREAM_SECONDS = 600, FINALIZE_REPLY_TIMEOUT_MS = 30000;
+  const window = { clearInterval() {}, clearTimeout() {} };
+  const saving = new Map(), syncRecordingCommandButtons = () => {}, showPlayerFeedback = () => {};
+  const flushDirectCheckpoints = () => {}, sendCheckpointMessage = sendRuntimeMessage;
+  ${ts.transpile(lifecycleFunctions.join("\n"), { target: ts.ScriptTarget.ES2022 })}
+  return {
+    start(id, video) {
+      directSession = createRecordingSession({ recordingId: id, settings: {} }, video, "video/webm", "webm");
+      watchDirectRecordingSource(directSession);
+      return directSession;
+    },
+    active: () => directSession, saving, setTime(t) { now = t; },
+    elapsed: getRecordingElapsedMs, stop: stopDirectRecording,
+    fail: failDirectRecordingSession, finish: finishDirectRecording,
+  };
+`).bind(null, recordingTime);
+for (const reason of ["ended", "encoder error", "original limit", "unstarted"]) {
+  const sent = [], video = new EventTarget();
+  const life = createLifecycle(async message => {
+    sent.push(message);
+    return { ok: true };
+  });
+  const session = life.start("first", video);
+  assert.equal(life.elapsed(), undefined);
+  if (reason === "unstarted") {
+    await life.stop("first");
+    assert.equal(life.active(), null);
+    assert.deepEqual(sent, [{ type: "CANCEL_RECORDING", recordingId: "first" }]);
+    continue;
+  }
+  session.startedAt = session.firstFrameAt = 1000;
+  session.checkpointIndex = 1;
+  let release;
+  session.checkpointSaveChain = new Promise(resolve => { release = resolve; });
+  if (reason === "original limit") {
+    let playback = 25;
+    session.originalStreamStart = 20;
+    session.originalPosition = () => playback;
+    life.setTime(60000);
+    assert.equal(life.elapsed(), 5000, "paused original follows playback, irrespective of wall time");
+    playback += 2;
+    assert.equal(life.elapsed(), 7000);
+    playback = session.originalStreamEnd = 620;
+    void life.finish(session);
+    assert.equal(sent[0].metadata.originalStreamEnd, 620);
+  } else {
+    const events = [], resumes = [];
+    session.recorder = {
+      state: "recording",
+      ...(reason === "ended" ? { dispose() {} } : {}),
+      pause() { this.state = "paused"; events.push("pause"); },
+      resume(...args) { this.state = "recording"; events.push("resume"); resumes.push(args); },
+      stop() { this.state = "inactive"; events.push("stop"); },
+    };
+    life.setTime(1500);
+    video.dispatchEvent(new Event("pause"));
+    life.setTime(2500);
+    video.dispatchEvent(new Event("waiting"));
+    life.setTime(4500);
+    assert.equal(life.elapsed(), 500, "overlapping pause and waiting events freeze both tracks once");
+    video.dispatchEvent(new Event("playing"));
+    life.setTime(4700);
+    video.dispatchEvent(new Event("waiting"));
+    life.setTime(5700);
+    session.resumeOnFrame();
+    life.setTime(6000);
+    assert.equal(life.elapsed(), 1000, "resume excludes the full paused and buffering intervals");
+    if (reason === "ended") video.dispatchEvent(new Event("ended"));
+    else life.fail(session, new Error("encoder stopped"));
+    assert.deepEqual(events, ["pause", "resume", "pause", "resume", "stop"]);
+    assert.deepEqual(resumes, reason === "ended" ? [[4500, 500], [5700, 700]] : [[], []],
+      "the worker receives the same elapsed time as the display, native resume has no arguments");
+    void life.finish(session);
+  }
+  await session.handoff;
+  assert.equal(life.active(), null);
+  assert.equal(life.saving.has("first"), true);
+  assert.deepEqual(sent.map(message => message.type), ["RECORDING_STOPPING"]);
+  const next = life.start("next", new EventTarget());
+  void life.finish(session);
+  release();
+  await session.finishPromise;
+  assert.equal(life.active(), next, "the previous save must leave the replacement session alone");
+  assert.equal(life.saving.has("first"), false);
+  assert.deepEqual(sent.map(message => message.type), ["RECORDING_STOPPING", "FINALIZE_RECORDING"]);
+}
+{
+  const sent = [], video = new EventTarget();
+  const life = createLifecycle(async message => { sent.push(message); return { ok: true }; });
+  const session = life.start("stop-paused", video);
+  session.startedAt = session.firstFrameAt = 1000;
+  session.checkpointIndex = 1;
+  session.recorder = { state: "recording", pause() { this.state = "paused"; }, stop() { this.state = "inactive"; } };
+  life.setTime(1500);
+  video.dispatchEvent(new Event("waiting"));
+  life.setTime(4500);
+  assert.equal(life.elapsed(), 500);
+  video.dispatchEvent(new Event("ended"));
+  life.setTime(9500);
+  await life.finish(session);
+  assert.equal(sent[0].metadata.pausedMs, 3000);
+  assert.equal(sent[1].pausedMs, 3000, "time waiting to flush the last chunk must not extend a pause");
+}
+console.log("recording pause, automatic stop and concurrent save checks passed");
+
 const video = { paused: false, readyState: 4, videoWidth: 1920, videoHeight: 1080, frame: 1, getVideoPlaybackQuality() { return { totalVideoFrames: this.frame }; } };
 let paints = 0;
 let cropChecks = 0;
@@ -404,6 +522,8 @@ for (const outcome of ["success", "failure", "rejection"]) {
   const { attach, setState } = new Function("window", "sendRuntimeMessage", `
     const RECORDING_STATUS = { idle: 'idle', recording: 'recording' }, RECORDING_MODE = { full: 'full', region: 'region' };
     const MILLISECONDS_PER_SECOND = 1000, activeRegionIndex = 0;
+    let restartAfterStop;
+    const isSaving = () => false;
     let currentRecordingState = { status: 'idle' }, recordingCommandInFlight = null, pendingRecordingTerminalCommand = null;
     const getDirectRecording = () => null;
     const showPlayerFeedback = () => {}, syncRecordingCommandButtons = () => {}, setRecordButtonContent = () => {}, getRecordingTimeText = () => '00:00';
@@ -433,12 +553,12 @@ console.log("recording border timer cleanup checks passed");
 
 // Exercise the real startup scope: clearing session fields alone cannot detect
 // a pending Promise handler that still retains the drawing closure.
-const createStartup = new Function("getRegionLimit", "getNextRecordingFrameDeadline", "playerState", "mimeType", "nativeCapture", `
+const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRecordingFrameDeadline", "playerState", "mimeType", "nativeCapture", `
   let directSession = null, recordingEncoderCheck, savedFirstScreenRecording = false;
   let now = 0;
   const performance = { now: () => now };
   const timers = new Map(), refs = {};
-  const window = { setInterval(fn) { timers.set(1, fn); return 1; }, clearInterval(id) { timers.delete(id); } };
+  const window = { setInterval(fn) { timers.set(1, fn); return 1; }, clearInterval(id) { timers.delete(id); }, clearTimeout() {} };
   class MediaStream {
     getTracks() { return []; } getVideoTracks() { return []; } getAudioTracks() { return []; }
   }
@@ -452,7 +572,7 @@ const createStartup = new Function("getRegionLimit", "getNextRecordingFrameDeadl
     const player = { ...playerState }; refs.video = new WeakRef(player); return player;
   };
   const waitForCurrentVideoFrame = async () => true;
-  const canUseSoftwareRecording = () => false;
+  const canUseSoftwareRecording = () => playerState.software === true;
   const prepareRecordingEncoder = async () => { refs.encoderPreparations = (refs.encoderPreparations ?? 0) + 1; };
   const computeDirectCropFromSelection = () => {
     refs.cropReads = (refs.cropReads ?? 0) + 1;
@@ -476,15 +596,13 @@ const createStartup = new Function("getRegionLimit", "getNextRecordingFrameDeadl
   const loadState = async () => ({ recordingState: {} });
   const HIGH_RECORDING_FRAME_RATE = 60, STANDARD_RECORDING_FRAME_RATE = 30, MILLISECONDS_PER_SECOND = 1000;
   const RECORDING_FORMAT = { mp4: "mp4", webm: "webm" };
-  const WEBM_REPAIR_MIN_GAP_SECONDS = 0.18;
-  const WEBM_REPAIR_MIN_OPENING_SECONDS = 0.75;
   const HTMLMediaElement = { HAVE_CURRENT_DATA: 2 };
   ${ts.transpile(startupFunctions.join("\n"), { target: ts.ScriptTarget.ES2022 })}
-  return { start: startDirectRecording, refs, timers,
+  return { start: startDirectRecording, refs, timers, firstFrameAt: () => directSession.firstFrameAt,
     tick(time) { now = time; timers.get(1)(); },
     stop() { releaseDirectRecordingCapture(directSession); },
     finish() { directSession.resolveFinish(); } };
-`).bind(null, getRegionLimit, getNextRecordingFrameDeadline);
+`).bind(null, recordingTime, getRegionLimit, getNextRecordingFrameDeadline);
 for (const allowMutedRecording of [undefined, false, true]) {
   for (const playerState of [{ muted: false, volume: 1 }, { muted: true, volume: 1 }, { muted: false, volume: 0 }]) {
     const recording = createStartup(playerState);
@@ -509,6 +627,18 @@ for (const nativeCapture of [true, 'fallback']) {
     'native capture must allocate a canvas context only when fallback painting is needed');
   recording.tick(33);
   assert.equal(recording.refs.canvasContexts ?? 0, nativeCapture === true ? 0 : 1, 'fallback must reuse its prepared context');
+  recording.stop(); recording.finish();
+}
+{
+  let frames = 0;
+  const recording = createStartup({ muted: false, volume: 1, readyState: 4, software: true },
+    "video/webm", () => { frames++; return true; });
+  await recording.start({ recordingId: "opening", fullPlayer: true, region: {}, settings: {} });
+  assert.equal(frames, 0, "no software picture should be queued ahead of the audio capture");
+  assert.equal(recording.firstFrameAt(), undefined);
+  recording.tick(280);
+  assert.equal(frames, 1);
+  assert.ok(recording.firstFrameAt() > 0, "the first picture must also set the recording clock");
   recording.stop(); recording.finish();
 }
 const stableRegions = createStartup({ muted: false, volume: 1, readyState: 4, videoWidth: 1920, videoHeight: 1080 });

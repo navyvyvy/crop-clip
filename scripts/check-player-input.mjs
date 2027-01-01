@@ -1,3 +1,4 @@
+import * as recordingTime from "../dist/shared/recording_time.js";
 import { loadAppState } from "../dist/shared/storage.js";
 import { getPlayerRecordingState } from "../dist/content/player_state.js";
 import { getShortcutKey } from "../dist/shared/shortcuts.js";
@@ -17,27 +18,28 @@ const compile = (...names) => ts.transpile(names.map(name => functions.get(name)
 const timeText = new Function('recordingCommandInFlight', 'directSession', 'showRecordingSize', 'formatRecordingTimer', 'startedAt', `
   const currentRecordingState = { startedAt };
   const getDirectRecording = () => directSession;
-  const Date = { now: () => 42001 };
+  const getRecordingElapsedMs = () => directSession?.elapsedMs;
   ${compile('getRecordingTimeText')}
   return getRecordingTimeText();
 `);
 assert.equal(timeText(null, null), '시작 중');
-assert.equal(timeText(null, { startedAt: 1 }, false, formatRecordingTimer), '00:42');
+assert.equal(timeText(null, { startedAt: 1 }, false, formatRecordingTimer), '시작 중', 'a timestamp alone must not advance the timer');
+assert.equal(timeText(null, { startedAt: 1, elapsedMs: 2500 }, false, formatRecordingTimer), '00:02', 'display the capture clock during a pause');
 assert.equal(timeText('STOP_RECORDING', null), '저장 중');
 assert.equal(timeText(null, { stopRequested: true }), '저장 중');
 assert.equal(timeText('CANCEL_RECORDING', null), '취소 중');
-assert.equal(timeText(null, { startedAt: 1, recordedBytes: 35_400_000 }, true, formatRecordingTimer), '약 35 MB · 00:42');
-assert.equal(timeText(null, { startedAt: 1, recordedBytes: 35_400_000 }, false, formatRecordingTimer), '00:42');
-assert.equal(timeText(null, {}, true, formatRecordingTimer, 1), '00:42');
+assert.equal(timeText(null, { startedAt: 1, elapsedMs: 42000, recordedBytes: 35_400_000 }, true, formatRecordingTimer), '약 35 MB · 00:42');
+assert.equal(timeText(null, { startedAt: 1, elapsedMs: 42000, recordedBytes: 35_400_000 }, false, formatRecordingTimer), '00:42');
+assert.equal(timeText(null, {}, true, formatRecordingTimer, 1), '시작 중', 'ignore stale global recording state');
 let finalizeReply;
-const finalizing = new Function('sendRuntimeMessage', `
+const finalizing = new Function('recordingTime', 'sendRuntimeMessage', `
   const session = { recordingId: 'saving', endedAt: 1, checkpointAbort: new AbortController(), resolveFinish() {} };
   const FINALIZE_REPLY_TIMEOUT_MS = 30_000;
   let directSession = session;
   const cleanupDirectRecordingSession = () => { directSession = null; };
-  ${compile('sendCheckpointMessage', 'finalizeDirectRecording')}
+  ${compile('sendCheckpointMessage', 'recordingMetadata', 'finalizeDirectRecording')}
   return { finish: () => finalizeDirectRecording(session), ownsRecording: () => directSession === session };
-`)(() => new Promise(resolve => { finalizeReply = resolve; }));
+`)(recordingTime, () => new Promise(resolve => { finalizeReply = resolve; }));
 const finalization = finalizing.finish();
 assert.equal(finalizing.ownsRecording(), true, 'keep the saving owner until final persistence acknowledges completion');
 finalizeReply({ ok: true });
@@ -62,29 +64,49 @@ for (const outcome of ['success', 'closed-tab', 'failed-stop', 'no-owner']) {
   ], 'popup stop reaches its recording tab directly and retains recovery on failure');
 }
 // Hold extension messaging and final storage separately from the input event.
-for (const mode of ['region', 'full']) {
-  let finish, settled = false, messages = 0;
+for (const mode of ['region', 'full']) for (const restart of [false, true]) {
+  let finish, handoff, settled = false;
+  const messages = [];
   const session = {
+    recordingId: 'previous',
     recorder: { state: 'recording', requestData() {}, stop() { this.state = 'inactive'; } },
     finishPromise: new Promise(resolve => { finish = resolve; }),
     sourceStream: { getTracks: () => [] }, outputStream: { getTracks: () => [] },
   };
-  const toggle = new Function('directSession', 'sendRuntimeMessage', `
+  const video = { currentSrc: 'blob:channel', currentTime: 24.25 };
+  let requested;
+  const toggle = new Function('recordingTime', 'directSession', 'video', 'sendRuntimeMessage', `
     const RECORDING_STATUS = { recording: 'recording' }, RECORDING_MODE = { full: 'full' };
     const currentRecordingState = { status: 'recording', mode: '${mode}' };
     const getDirectRecording = () => directSession;
-    let recordingCommandInFlight = null, pendingRecordingTerminalCommand = null;
+    const findPrimaryVideoElement = () => video;
+    let recordingCommandInFlight = null, pendingRecordingTerminalCommand = null, restartAfterStop;
+    const saving = new Map(), isSaving = () => false, ignoreRecordingRejection = () => {};
     const window = { clearInterval() {} };
     const syncRecordingCommandButtons = () => {}, showPlayerFeedback = () => {};
-    ${compile('toggleRecording', 'runRecordingCommand', 'stopDirectRecording', 'requestDirectPartStop', 'releaseDirectRecordingCapture', 'stopRecordingStream')}
+    ${compile('currentPlayback', 'toggleRecording', 'runRecordingCommand', 'stopDirectRecording', 'stopAndSaveRecording', 'beginRecordingHandoff', 'recordingMetadata', 'requestDirectPartStop', 'releaseDirectRecordingCapture', 'stopRecordingStream')}
     return () => toggleRecording(${mode === 'full'});
-  `)(session, () => { messages++; return new Promise(() => {}); });
+  `)(recordingTime, session, video, message => {
+    messages.push(message.type);
+    if (message.type === "START_FULL_RECORDING") requested = message.playback;
+    if (message.type === 'RECORDING_STOPPING') return new Promise(resolve => { handoff = resolve; });
+    return Promise.resolve({ ok: true, data: { recordingId: 'next' } });
+  });
   const stopping = toggle().then(() => { settled = true; });
   assert.equal(session.recorder.state, 'inactive', 'stop input must stop the local encoder without waiting for extension messaging');
   assert.equal(session.cleanedUp, true, 'capture must be released before a delayed encoder stop event or storage acknowledgement');
-  await toggle();
-  assert.equal(settled, false, 'keep saving state until the final data is persisted');
-  assert.equal(messages, 0, 'local stop must not depend on a busy background worker');
+  assert.equal(settled, false, 'wait for the handoff or final persistence');
+  assert.deepEqual(messages, ['RECORDING_STOPPING']);
+  if (restart) {
+    await toggle();
+    assert.equal(messages.length, 1, 'wait for recording state to be released');
+    video.currentTime += 2.2;
+    handoff({ ok: true });
+    await stopping;
+    if (mode === 'full') assert.equal(requested.position, 24.25, 'restart must retain the click position across slow handoff');
+    assert.deepEqual(messages, ['RECORDING_STOPPING', mode === 'full' ? 'START_FULL_RECORDING' : 'START_RECORDING'],
+      'pressing again during handoff must start the next capture before final persistence');
+  }
   finish();
   await stopping;
 }
@@ -103,6 +125,7 @@ globalThis.chrome = { storage: { local: { get: () => new Promise(resolve => read
   const sent = [];
   const run = new Function('directSession', 'sent', `
     const currentRecordingState = { status: 'recording', recordingId: 'new' };
+    let restartAfterStop;
     let recordingCommandInFlight = null, pendingRecordingTerminalCommand = null;
     const getDirectRecording = () => directSession;
     const syncRecordingCommandButtons = () => {}, showPlayerFeedback = () => {};
@@ -185,6 +208,7 @@ let captures = 0, now = 1000;
 const render = new Function('button', 'full', 'command', 'queued', 'state', `
   const RECORDING_STATUS = { recording: 'recording' }, RECORDING_MODE = { full: 'full' };
   const currentRecordingState = state, recordingCommandInFlight = command, pendingRecordingTerminalCommand = queued;
+  const getDirectRecording = () => null, isSaving = () => false;
   const withShortcut = label => label;
   ${compile('setRecordButtonContent', 'getRecordIconSvg', 'setChzzkButtonPresentation', 'setChzzkToolContent')}
   setRecordButtonContent(button, full);
@@ -207,6 +231,9 @@ for (const full of [false, true]) {
   assert.match(attrs.get('aria-label'), /녹화 시작/);
   assert.notEqual(control.innerHTML, pendingIcon);
   render(control, full, null, null, { status: 'recording', mode: full ? 'full' : 'region' });
+  assert.equal(attrs.has('data-recording'), false, 'wait for capture before showing a recording indicator');
+  assert.match(attrs.get('aria-label'), /시작 중/);
+  render(control, full, null, null, { status: 'recording', startedAt: 1, mode: full ? 'full' : 'region' });
   assert.match(attrs.get('aria-label'), /녹화 정지/);
   assert.equal(attrs.has('data-recording'), true);
   render(control, full, null, null, { status: 'idle', recordingElsewhere: true });
@@ -221,11 +248,13 @@ for (const mode of ['region', 'full']) for (const outcome of ['stop', 'cancel', 
   const api = new Function('sendRuntimeMessage', 'presentations', `
     const RECORDING_STATUS = { idle: 'idle', recording: 'recording' }, RECORDING_MODE = { region: 'region', full: 'full' };
     let currentRecordingState = { status: 'idle' }, recordingCommandInFlight = null, pendingRecordingTerminalCommand = null;
+    let restartAfterStop;
+    const isSaving = () => false;
     const getDirectRecording = () => null;
     const findPrimaryVideoElement = () => null;
     const window = { alert: message => { throw Error(message); } }, showPlayerFeedback = () => {};
     const syncRecordingCommandButtons = () => presentations.push(recordingCommandInFlight);
-    ${compile('runRecordingCommand', 'toggleRecording', 'cancelRecording')}
+    ${compile('currentPlayback', 'runRecordingCommand', 'toggleRecording', 'cancelRecording')}
     return { cancel: cancelRecording, toggle: () => toggleRecording(${mode === 'full'}), setState(state) { currentRecordingState = state; } };
   `)(message => { commands.push(message.type); return new Promise((resolve, reject) => replies.push({ resolve, reject })); }, presentations);
   const started = api.toggle();

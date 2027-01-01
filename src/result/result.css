@@ -434,6 +434,16 @@ select:focus-visible {
   background: #000;
 }
 
+.gap-repair-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--muted);
+}
+
 .trim-editor {
   padding: 18px 2px 4px;
 }

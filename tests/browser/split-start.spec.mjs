@@ -1,5 +1,5 @@
 import { test, expect, interceptDownloads, decodeDownloads, expectResultResourcesReleased } from './fixtures.mjs';
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 
 function firstSyncSample(bytes) {
   const data = Buffer.from(bytes);
@@ -641,8 +641,20 @@ test('large normal MP4 edits download from disk without reading full outputs int
   await expect(result.locator('#split-result-summary')).toHaveText('나눈 파일 (2개)');
   await expect(result.locator('#split-button')).toBeEnabled();
   expect(await result.evaluate(() => window.splitDiskAudit)).toEqual({ mounts: 4, reads: 1 });
-  await interceptDownloads(result);
-  for (const button of await result.locator('#split-files-list button').all()) await button.click();
+  // Disk-backed parts go through chrome.downloads so the workspace can stay
+  // alive until completion. Decode the actual files after each transfer.
+  const saved = [];
+  for (const index of [1, 2]) {
+    const pending = result.waitForEvent('download');
+    await result.getByRole('button', { name: `${index}번 파일 다운로드` }).click();
+    const file = await pending;
+    expect(await file.failure()).toBeNull();
+    await expect(result.locator('#split-status')).toHaveText(`${index}번 파일 저장이 완료되었습니다.`);
+    saved.push((await readFile(await file.path())).toString('base64'));
+  }
+  await result.evaluate(files => {
+    window.testDownloads = files.map(data => new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))], { type: 'video/webm' }));
+  }, saved);
   expect(await decodeDownloads(result)).toEqual([true, true]);
   await result.locator('#split-format-select').selectOption('mp4');
   await result.locator('#trim-start-input').fill('0.3');
@@ -699,19 +711,6 @@ test('large normal MP4 edits download from disk without reading full outputs int
   expect(await decodeDownloads(result, 4)).toEqual([true]);
   await expect.poll(jobCount).toBe(1);
   expect(await result.evaluate(() => window.splitDiskAudit.reads)).toBe(1);
-  await result.evaluate(async id => {
-    const { getPartsByRecordingId, putPart } = await import('/shared/idb.js');
-    const [source] = await getPartsByRecordingId(id);
-    const padding = new Uint8Array(64 * 1024 * 1024);
-    new DataView(padding.buffer).setUint32(0, padding.length);
-    padding.set([102, 114, 101, 101], 4);
-    const blob = new Blob([source.blob, padding], { type: source.mimeType });
-    await putPart({ ...source, blob, size: blob.size, startupTrimSeconds: 1.6 });
-  }, id);
-  await result.reload();
-  await expect(result.locator('#split-status')).toHaveText('녹화 초반의 끊긴 구간을 제외했습니다.');
-  await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeCloseTo(4 - 1.6, 1);
-  await expect.poll(jobCount).toBe(1);
   await result.close();
   await worker.evaluate(async id => {
     const key = `delete-recording:${id}`;

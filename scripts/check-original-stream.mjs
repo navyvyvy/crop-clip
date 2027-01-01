@@ -85,8 +85,12 @@ try {
     return new Response(data, { status: data ? 200 : 404 });
   };
   const source = await openOriginalStream(url, 121.69, new AbortController().signal);
-  const chunks = [];
-  const end = await source.record(async blob => { chunks.push(Buffer.from(await blob.arrayBuffer())); }, () => 122.4, () => 122.4);
+  const chunks = [], boundaries = [];
+  const end = await source.record(async (blob, savedThrough) => {
+    chunks.push(Buffer.from(await blob.arrayBuffer()));
+    boundaries.push(savedThrough);
+  }, () => 122.4, () => 122.4);
+  assert.deepEqual(boundaries, [122, 124], "persist fragment ends independently of the requested clip end");
   assert.equal(end, 122.4);
   assert.deepEqual(chunks, [Buffer.concat([init, first]), last], "keep the click's containing segment and stop after the endpoint is covered");
   await assert.rejects(() => source.record(() => assert.fail("the first chunk was already handed off"), () => 122.4, () => 122.4), /이미 시작/);

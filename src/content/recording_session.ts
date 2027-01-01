@@ -1,4 +1,4 @@
-import type { Settings } from "../shared/types.js";
+import type { RecordingChunkRecord, Settings } from "../shared/types.js";
 import type { DirectCropPlacement } from "./crop_layout.js";
 import type { createVideoFrameCapture } from "./frame_capture.js";
 import type { SoftwareRecorder } from "./software_recording.js";
@@ -7,6 +7,7 @@ const RECORDER_STOP_EVENT_TIMEOUT_MS = 5_000;
 
 export interface DirectRecordingSession {
   recordingId: string;
+  fullPlayer?: boolean;
   settings: Settings;
   video: HTMLVideoElement | null;
   sourceStream?: MediaStream;
@@ -22,8 +23,17 @@ export interface DirectRecordingSession {
   startupTrimSeconds?: number;
   originalStreamStart?: number;
   originalStreamEnd?: number;
+  originalPosition?: () => number;
   recordedBytes: number;
   startedAt?: number;
+  firstFrameAt?: number;
+  firstFramePosition?: number;
+  pausedAt?: number;
+  pausedMs: number;
+  startOnFrame?: () => void;
+  resumeOnFrame?: () => void;
+  collectingOpening?: boolean;
+  confirmFirstFrame?: () => void;
   originalProbe?: AbortController;
   originalStreamFallback?: true;
   stopOriginalStream?: () => void;
@@ -31,7 +41,7 @@ export interface DirectRecordingSession {
   baseName?: string;
   checkpointIndex: number;
   checkpointSaveChain: Promise<void>;
-  pendingChunks: Array<{ blob: Blob; capturedAt: number }>;
+  pendingChunks: Array<Pick<RecordingChunkRecord, "blob" | "capturedAt" | "pausedMs" | "originalSavedThrough">>;
   pendingBytes: number;
   checkpointSaving: boolean;
   checkpointAbort: AbortController;
@@ -44,6 +54,9 @@ export interface DirectRecordingSession {
   cancelRequested: boolean;
   cleanedUp: boolean;
   closingPart: boolean;
+  handoff?: Promise<void>;
+  finishing?: boolean;
+  captureError?: Error;
   finishPromise: Promise<void>;
   resolveFinish: () => void;
   rejectFinish: (error: Error) => void;
@@ -74,6 +87,9 @@ export function releaseDirectRecordingCapture(session: DirectRecordingSession): 
   }
   session.sourceChangeCleanup?.();
   session.sourceChangeCleanup = undefined;
+  session.startOnFrame = undefined;
+  session.resumeOnFrame = undefined;
+  session.originalPosition = undefined;
   session.frameCapture?.close();
   session.frameCapture = undefined;
   session.stopOriginalStream = undefined;
@@ -89,6 +105,7 @@ export function releaseDirectRecordingCapture(session: DirectRecordingSession): 
 }
 
 export function releaseDirectRecordingRecorder(session: DirectRecordingSession): void {
+  session.confirmFirstFrame = undefined;
   window.clearTimeout(session.stopEventTimer);
   session.stopEventTimer = undefined;
   session.finishAfterStop = undefined;
@@ -97,7 +114,10 @@ export function releaseDirectRecordingRecorder(session: DirectRecordingSession):
   session.recorder.onstart = null;
   session.recorder.onerror = null;
   session.recorder.onstop = null;
-  if ("dispose" in session.recorder) session.recorder.dispose();
+  if ("dispose" in session.recorder) {
+    session.recorder.ongap = undefined;
+    session.recorder.dispose();
+  }
   session.recorder = undefined;
 }
 
@@ -107,7 +127,7 @@ export function requestDirectPartStop(session: DirectRecordingSession): void {
     session.stopOriginalStream();
     return;
   }
-  if (!session.recorder || session.recorder.state === "inactive" || session.closingPart) {
+  if (!session.recorder || session.closingPart) {
     return;
   }
 
@@ -115,7 +135,8 @@ export function requestDirectPartStop(session: DirectRecordingSession): void {
   session.endedAt ??= Date.now();
   try {
     // stop() delivers the final data; keep its handlers until onstop finishes saving.
-    session.recorder.stop();
+    // An asynchronous encoder failure can set inactive before its final events.
+    if (session.recorder.state !== "inactive") session.recorder.stop();
     if (!session.cancelRequested && session.finishAfterStop) {
       session.stopEventTimer = window.setTimeout(() => session.finishAfterStop?.(true), RECORDER_STOP_EVENT_TIMEOUT_MS);
     }

@@ -1,3 +1,4 @@
+import { originalDurationSeconds, screenDurationMs } from "../shared/recording_time.js";
 import { canvasToBlob } from "../shared/canvas.js";
 import { MEDIA_SEEK_TOLERANCE_SECONDS, MediaEventTimeoutError, createObjectUrlSource, releaseVideoSource, getPartSource, pickRecorderMimeType, waitForMediaEvent, hydratePart, loadVideoForPart, seekVideo, recordVideoRange, type LoadedPart } from "./media.js";
 import { downloadSource, downloadSourcesSequentially, downloadSourcesAndConfirm, sendBackgroundResult } from "./downloads.js";
@@ -5,11 +6,12 @@ import { capMp4PlaybackDuration } from "./mp4_duration.js";
 import { readMp4VideoCodec } from "../shared/mp4_boxes.js";
 import { loadFfmpeg, releaseFfmpeg, deleteFfmpegFile, clearFfmpegOutputs, readFfmpegBlob, type FfmpegLike } from "./ffmpeg.js";
 import { getPart, getPartsByRecordingId, getRecording, putPart, putRecording } from "../shared/idb.js";
-import { buildGapRepairAudioFilter, buildGapRepairVideoTimestamps, findRepairableVideoGaps, getRemovedGapSeconds } from "./webm_gap_repair.js";
+import { buildGapRepairAudioFilter, buildGapRepairVideoTimestamps, findRepairableVideoGaps, getRemovedGapSeconds, readGapProbe } from "./webm_gap_repair.js";
 import { openEditOutputs } from "../shared/temporary_outputs.js";
 import type { AutoDownloadHandledMessage, DeletionScheduleRequest, MessageResponse } from "../shared/messages.js";
 import { getShortcutKey, isEditableShortcutTarget } from "../shared/shortcuts.js";
 import { loadSettings } from "../shared/storage.js";
+import { normalizeSettings } from "../shared/normalize.js";
 import {
   bytesToMegabytes,
   estimateRangeSize,
@@ -32,7 +34,7 @@ import {
   type TimeRange,
   type TimeRangeHandle,
 } from "../shared/time_range.js";
-import { RECORDING_FORMAT, SPLIT_COUNTS, STANDARD_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, STARTUP_TRIM_MAX_SECONDS, type RecordingFormat, type RecordingRecord, type Settings } from "../shared/types.js";
+import { RECORDING_FORMAT, SPLIT_COUNTS, STANDARD_RECORDING_FRAME_RATE, STARTUP_TRIM_MAX_SECONDS, type RecordingFormat, type RecordingRecord, type Settings } from "../shared/types.js";
 
 const params = new URLSearchParams(location.search);
 const recordingId = params.get("id") ?? "";
@@ -110,6 +112,8 @@ const elements = {
   splitFilesList: document.getElementById("split-files-list") as HTMLDivElement,
   emptyMessage: document.getElementById("empty-message") as HTMLParagraphElement,
   downloadOriginalButton: document.getElementById("download-original-button") as HTMLButtonElement,
+  gapRepairNotice: document.getElementById("gap-repair-notice") as HTMLDivElement,
+  downloadBeforeRepairButton: document.getElementById("download-before-repair-button") as HTMLButtonElement,
   downloadCurrentButton: document.getElementById("download-current-button") as HTMLButtonElement,
   downloadCurrentLabel: document.getElementById("download-current-label") as HTMLSpanElement,
   closeButton: document.getElementById("close-button") as HTMLButtonElement,
@@ -157,7 +161,6 @@ const RESULT_LOAD_MAX_ATTEMPTS = 120;
 const RESULT_LOAD_RETRY_MS = 500;
 const DOWNLOAD_FILENAME_TIMEOUT_MS = 1_000;
 const SEEK_METADATA_VERSION = 1;
-const STARTUP_MIN_PLAYABLE_SECONDS = 0.5;
 const DISK_OUTPUT_MIN_BYTES = 64 * 1024 * 1024;
 const FFMPEG_LOAD_START_PERCENT = 3;
 const FFMPEG_READY_PERCENT = 8;
@@ -484,6 +487,13 @@ function getRecordingDownload(part: LoadedPart): { source: Blob | string; filena
   return { source: getPartSource(part), filename: part.filename };
 }
 
+function getBeforeRepairDownloads(): Array<{ source: Blob; filename: string }> {
+  return parts.flatMap(part => part.originalBlob ? [{
+    source: part.originalBlob,
+    filename: `${getFilenameBase(getRecordingFilename(part.filename))}_보정전.${part.extension}`,
+  }] : []);
+}
+
 function getRecordingFilename(filename: string, duration = 0): string {
   const match = /^(.+_\d{8}_\d{6})(?:_(?:\d+h)?(?:\d+m)?\d+s)?(\.(?:webm|mp4))$/i.exec(filename);
   if (!match) return filename;
@@ -509,7 +519,8 @@ function getRecordingDurationFallback(): number {
   }
 
   const removed = parts.reduce((seconds, part) => seconds + (part.removedVideoGapSeconds ?? 0), 0);
-  const seconds = (recording.endedAt - recording.createdAt) / MILLISECONDS_PER_SECOND - removed;
+  const durationMs = recording.activeDurationMs ?? screenDurationMs(recording.createdAt, recording.endedAt);
+  const seconds = durationMs / MILLISECONDS_PER_SECOND - removed;
   return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
 }
 
@@ -547,77 +558,33 @@ async function makeWebmSeekable(part: LoadedPart): Promise<LoadedPart> {
   }
 }
 
-async function trimMp4Startup(part: LoadedPart, trimSeconds: number, disk?: FileSystemDirectoryHandle): Promise<{ blob: Blob; cutSeconds: number } | null> {
-  return withFfmpegInput(part, async (ffmpeg, inputName) => {
-    const list = "output-startup.csv";
-    const name = "output-startup-1.mp4";
-    const validStart = async (path: string) => await ffmpeg.exec([
-      "-xerror", "-i", path, "-map", "0:v:0", "-frames:v", "1", "-abort_on", "empty_output", "-f", "null", "-",
-    ]) === 0;
-    if (disk) await mountEditOutput(ffmpeg, disk, "output-startup-0.mp4");
-    const output = disk && await mountEditOutput(ffmpeg, disk, name);
-    const code = await ffmpeg.exec([
-      "-i", inputName, "-map", "0", "-c", "copy", "-f", "segment",
-      "-segment_format", "mp4", "-segment_times", String(trimSeconds),
-      "-segment_list", list, "-segment_list_type", "csv", "-reset_timestamps", "1",
-      "output-startup-%d.mp4",
-    ]);
-    if (code === 0) {
-      const data = await ffmpeg.readFile(list);
-      const rows = (typeof data === "string" ? data : new TextDecoder().decode(data)).trim().split("\n");
-      const [, start, end] = rows.find(row => row.startsWith(`${name},`))?.split(",") ?? [];
-      const cutSeconds = Number(start);
-      // A later keyframe can discard valid footage after playback has already resumed.
-      if (Math.abs(cutSeconds - trimSeconds) <= 0.05
-        && Number(end) - cutSeconds >= STARTUP_MIN_PLAYABLE_SECONDS && await validStart(name)) {
-        const blob = await readEditOutput(ffmpeg, name, "video/mp4", output);
-        if (blob.size > 0) return { blob, cutSeconds };
-      }
-    }
-
-    await clearFfmpegOutputs(ffmpeg, true);
-    const preciseName = "output-startup-trimmed.mp4";
-    const preciseFile = disk && await mountEditOutput(ffmpeg, disk, preciseName);
-    const preciseCode = await ffmpeg.exec([
-      "-ss", String(trimSeconds), "-i", inputName, "-map", "0:v:0", "-map", "0:a:0?",
-      "-c", "copy", "-use_editlist", "1", "-avoid_negative_ts", "disabled", "-movflags", "+faststart",
-      preciseName,
-    ]);
-    if (preciseCode !== 0 || !await validStart(preciseName)) return null;
-    const blob = await readEditOutput(ffmpeg, preciseName, "video/mp4", preciseFile);
-    return blob.size > 0 ? { blob, cutSeconds: trimSeconds } : null;
-  }, "녹화 초반의 끊긴 구간을 정리하는 중입니다.");
-}
-
-async function repairWebmGaps(part: LoadedPart, opening: boolean, middle: boolean): Promise<LoadedPart | undefined> {
+async function repairRecordedGaps(part: LoadedPart, opening: boolean, middle: boolean): Promise<LoadedPart | undefined> {
   if (!part.blob) return;
-  const workspace = part.size >= DISK_OUTPUT_MIN_BYTES ? await createEditWorkspace(part.recordingId) : undefined;
+  let workspace: Awaited<ReturnType<typeof createEditWorkspace>> | undefined;
   try {
     return await withFfmpegInput(part, async (ffmpeg, inputName) => {
-      const probeName = "output-gap-probe.json";
+      const probeName = "output-gap-probe.csv";
       await ffmpeg.ffprobe(["-v", "error", ...(!middle ? ["-read_intervals", `%+${STARTUP_TRIM_MAX_SECONDS}`] : []),
         "-show_packets", "-show_streams", "-show_format",
-        "-show_entries", "packet=codec_type,pts_time:stream=codec_type:format=start_time", "-of", "json", "-o", probeName, inputName], 8_000);
-      const json = await ffmpeg.readFile(probeName);
-      const probe = JSON.parse(typeof json === "string" ? json : new TextDecoder().decode(json)) as {
-        packets?: { codec_type?: string; pts_time?: string }[];
-        streams?: { codec_type?: string }[];
-        format?: { start_time?: string };
-      };
-      const origin = Number(probe.format?.start_time) || 0;
-      const frames = (probe.packets ?? []).filter(packet => packet.codec_type === "video").map(packet => Number(packet.pts_time) - origin);
+        "-show_entries", "packet=codec_type,pts_time:stream=codec_type:format=start_time", "-of", "csv", "-o", probeName, inputName], 8_000);
+      const data = await ffmpeg.readFile(probeName);
+      await deleteFfmpegFile(ffmpeg, probeName, true);
+      const { frames, hasAudio } = readGapProbe(typeof data === "string" ? data : new TextDecoder().decode(data));
       const gaps = findRepairableVideoGaps(frames, part.frameRate, { opening, middle });
       if (!gaps.length) return;
 
-      const name = "output-gap-repaired.webm";
+      if (part.size >= DISK_OUTPUT_MIN_BYTES) workspace = await createEditWorkspace(part.recordingId);
+      const format = part.extension;
+      const name = `output-gap-repaired.${format}`;
+      // Only the audio is re-encoded; keep the codec the recording already uses.
+      const audioCodec = format === RECORDING_FORMAT.webm ? "libvorbis" : part.mimeType.includes("opus") ? "libopus" : "aac";
       const output = workspace && await mountEditOutput(ffmpeg, workspace.disk, name);
-      const hasAudio = probe.streams?.some(stream => stream.codec_type === "audio") === true;
       const code = await ffmpeg.exec(["-i", inputName, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", buildGapRepairVideoTimestamps(gaps),
-        ...(hasAudio ? ["-filter_complex", buildGapRepairAudioFilter(gaps), "-map", "[a]", "-c:a", "libvorbis"] : []),
-        "-cues_to_front", "1", "-f", getWebmMuxer(part), name]);
+        ...(hasAudio ? ["-filter_complex", buildGapRepairAudioFilter(gaps), "-map", "[a]", "-c:a", audioCodec] : []),
+        ...(format === RECORDING_FORMAT.webm ? ["-cues_to_front", "1", "-f", getWebmMuxer(part)] : ["-movflags", "+faststart"]), name]);
       if (code !== 0 || await ffmpeg.exec(["-xerror", "-i", name, "-map", "0:v:0", "-frames:v", "1",
         "-abort_on", "empty_output", "-f", "null", "-"]) !== 0) return;
-      const blob = await readEditOutput(ffmpeg, name, "video/webm", output);
+      const blob = await readEditOutput(ffmpeg, name, `video/${format}`, output);
       if (!blob.size) return;
       return await savePreparedPart({ ...part, blob, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
         inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined,
@@ -630,7 +597,7 @@ async function repairWebmGaps(part: LoadedPart, opening: boolean, middle: boolea
 
 async function prepareOriginalStream(part: LoadedPart): Promise<LoadedPart> {
   const start = part.originalStreamStart!;
-  const duration = part.originalStreamEnd === undefined ? undefined : part.originalStreamEnd - start;
+  const duration = part.originalStreamEnd === undefined ? undefined : originalDurationSeconds(start, part.originalStreamEnd);
   const storageError = () => new Error("대용량 원본을 저장할 임시 공간을 열 수 없습니다. 저장 공간을 확보한 뒤 다시 시도하거나 방송 조각을 백업하세요.");
   const useDisk = part.size >= DISK_OUTPUT_MIN_BYTES;
   if (useDisk && (!navigator.locks || !navigator.storage?.getDirectory)) throw storageError();
@@ -687,120 +654,36 @@ async function prepareRecordedFiles(includeSeekMetadata: boolean): Promise<strin
 
   setWorkStatus("미리보기 탐색 정보를 준비하는 중입니다.");
   const prepared: LoadedPart[] = [];
-  const recordedDuration = getRecordingDurationFallback();
-  let cutSeconds = 0;
-  let keptUntrimmed = false;
-  let repairedWebm = false;
+  let repairedGaps = false;
   for (const source of parts) {
     if (source.originalStreamStart !== undefined) {
       prepared.push(await prepareOriginalStream(source));
       continue;
     }
-    if (source.extension === RECORDING_FORMAT.webm) {
-      const opening = Boolean(source.inspectStartup || source.startupTrimSeconds);
-      const middle = source.repairVideoGaps === true;
-      const repaired = opening || middle ? await repairWebmGaps(source, opening, middle).catch(() => undefined) : undefined;
-      if (repaired) {
-        repairedWebm = true;
-        prepared.push(repaired);
-      } else {
-        const part = { ...source, inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined };
-        prepared.push(includeSeekMetadata ? await makeWebmSeekable(part) : part);
-      }
-      continue;
+    const opening = Boolean(source.inspectStartup || source.startupTrimSeconds);
+    const middle = source.repairVideoGaps === true;
+    // The opening is never cut: only the frozen interval is removed, so the first frame stays.
+    const repaired = opening || middle ? await repairRecordedGaps(source, opening, middle).catch(() => undefined) : undefined;
+    if (repaired) {
+      repairedGaps = true;
+      prepared.push(repaired);
+    } else {
+      const part = { ...source, inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined };
+      prepared.push(includeSeekMetadata && part.extension === RECORDING_FORMAT.webm ? await makeWebmSeekable(part) : part);
     }
-    const enoughAfterCaptureHint = !source.startupTrimSeconds
-      || recordedDuration >= source.startupTrimSeconds + STARTUP_MIN_PLAYABLE_SECONDS;
-    const trimSeconds = source.inspectStartup && enoughAfterCaptureHint
-      ? await inspectRecordedStartup(source).catch(() => source.startupTrimSeconds)
-      : source.startupTrimSeconds;
-    const part = source.inspectStartup ? {
-      ...source,
-      inspectStartup: undefined,
-      startupTrimSeconds: trimSeconds,
-    } : source;
-    if (trimSeconds && recordedDuration >= trimSeconds + STARTUP_MIN_PLAYABLE_SECONDS) {
-      let workspace: Awaited<ReturnType<typeof createEditWorkspace>> | undefined;
-      try {
-        if (part.size >= DISK_OUTPUT_MIN_BYTES) workspace = await createEditWorkspace(part.recordingId);
-        const cut = await trimMp4Startup(part, trimSeconds, workspace?.disk);
-        if (cut) {
-          const trimmed = {
-            ...part,
-            blob: cut.blob,
-            originalBlob: part.originalBlob ?? part.blob,
-            size: cut.blob.size,
-            seekMetadataVersion: SEEK_METADATA_VERSION,
-            startupTrimSeconds: undefined,
-          } satisfies LoadedPart;
-          if (workspace) await releaseFfmpeg();
-          prepared.push(await savePreparedPart(trimmed, Boolean(workspace)));
-          cutSeconds += cut.cutSeconds;
-          continue;
-        }
-      } catch {
-        // A failed startup trim must leave the saved recording available.
-      } finally {
-        await workspace?.remove().catch(() => {});
-      }
-    }
-    keptUntrimmed ||= Boolean(trimSeconds);
-    prepared.push(part);
   }
   parts = prepared;
 
   if (recording) {
     recording = {
       ...recording,
-      createdAt: Math.min(recording.endedAt, recording.createdAt + cutSeconds * MILLISECONDS_PER_SECOND),
       totalSize: parts.reduce((sum, part) => sum + part.size, 0),
     };
     await putRecording(recording).catch(() => {});
   }
   recordingDurationSeconds = getRecordingDurationFallback();
-  if (keptUntrimmed) return "초반 구간을 정리할 수 없어 원본을 유지했습니다.";
-  if (cutSeconds > 0) return "녹화 초반의 끊긴 구간을 제외했습니다.";
-  if (repairedWebm) return "녹화 파일의 끊긴 구간을 정리했습니다.";
+  if (repairedGaps) return "녹화 파일의 끊긴 구간을 정리했습니다.";
   return undefined;
-}
-
-async function inspectRecordedStartup(part: LoadedPart): Promise<number | undefined> {
-  return withFfmpegInput(part, async (ffmpeg, inputName) => {
-    const output = "output-startup-probe.json";
-    await ffmpeg.ffprobe([
-      "-v", "error", "-select_streams", "v:0", "-read_intervals", `%+${STARTUP_TRIM_MAX_SECONDS}`,
-      "-show_packets", "-show_format", "-show_entries", "packet=pts_time:format=start_time",
-      "-of", "json", "-o", output, inputName,
-    ], 4_000);
-    // The bundled core can return -1 even after writing complete probe JSON.
-    const data = await ffmpeg.readFile(output);
-    const probe = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)) as {
-      format?: { start_time?: string }; packets?: { pts_time?: string }[];
-    };
-    const origin = Number(probe.format?.start_time) || 0;
-    // Presentation order can differ from packet order for H.264 B-frames.
-    const frames = [...new Set((probe.packets ?? []).map(packet => Number(packet.pts_time) - origin)
-      .filter(time => Number.isFinite(time) && time >= 0 && time <= STARTUP_TRIM_MAX_SECONDS))].sort((a, b) => a - b);
-    const gaps = frames.map((time, index) => time - (frames[index - 1] ?? 0));
-    const stableFrameGapSeconds = 0.065;
-    let waitingForOpeningRecovery = false;
-    let recovery: number | undefined;
-    for (const [index, time] of frames.entries()) {
-      if ((frames[index - 1] ?? 0) > STARTUP_STALL_WINDOW_SECONDS) break;
-      if (time <= STARTUP_SHORT_STALL_WINDOW_SECONDS
-        && (index <= 1 || gaps[index - 1] <= stableFrameGapSeconds) && gaps[index] >= STARTUP_SHORT_STALL_SECONDS) {
-        waitingForOpeningRecovery = true;
-      }
-      const following = gaps.slice(index + 1, index + 4);
-      if (following.length < 3 || following.some(gap => gap > stableFrameGapSeconds)) continue;
-      const preceding = gaps.slice(Math.max(0, index - 3), index + 1);
-      if (waitingForOpeningRecovery || gaps[index] >= 0.18 || preceding.filter(gap => gap >= 0.075).length >= 3) {
-        recovery = time;
-        waitingForOpeningRecovery = false;
-      }
-    }
-    return recovery;
-  }, "첫 녹화 파일의 초반 프레임을 확인하는 중입니다.");
 }
 
 function getSelectedSourcePart(): LoadedPart | undefined {
@@ -1492,6 +1375,8 @@ function renderHeader(): void {
 function renderActions(): void {
   const hasSelectedRange = Boolean(getActiveTimeRange());
   elements.downloadOriginalButton.hidden = !hasSelectedRange;
+  elements.gapRepairNotice.hidden = !parts.some(part => part.originalBlob);
+  elements.downloadBeforeRepairButton.disabled = workBusy;
   elements.downloadCurrentLabel.textContent = downloadWhenReady ? "다운로드 예약됨" : hasSelectedRange ? "구간 다운로드" : "다운로드";
   elements.downloadCurrentButton.title = downloadWhenReady ? "다운로드 예약됨" : canQueueDownload
     ? "파일 준비가 끝나면 다운로드" : hasSelectedRange ? "현재 선택 구간 다운로드" : "전체 결과 다운로드";
@@ -1536,7 +1421,16 @@ function renderSplitDownloads(): void {
     button.title = "다운로드";
     button.setAttribute("aria-label", `${segment.index}번 파일 다운로드`);
     button.addEventListener("click", () => {
-      downloadSource(segment.blob, segment.filename);
+      if (!removeSplitOutput) {
+        downloadSource(segment.blob, segment.filename);
+        return;
+      }
+      // A new trim or split would delete the file backing this download.
+      void runResultJob(async () => {
+        setWorkStatus(`${segment.index}번 파일을 저장하는 중입니다.`);
+        await downloadSourcesAndConfirm([{ source: segment.blob, filename: segment.filename }]);
+        setWorkStatus(`${segment.index}번 파일 저장이 완료되었습니다.`);
+      }, "나눈 파일을 저장하지 못했습니다.");
     });
 
     chip.append(index, meta, button);
@@ -1603,10 +1497,15 @@ async function markAutoDownloadHandled(): Promise<void> {
     type: "AUTO_DOWNLOAD_HANDLED",
     recordingId,
   };
-  const response = await chrome.runtime.sendMessage<AutoDownloadHandledMessage, MessageResponse>(message);
-  if (!response.ok) {
-    throw new Error(response.error);
+  // A lost acknowledgement must never repeat a successful browser download.
+  for (let attempt = 0; attempt < 2 && !resultLifetime.signal.aborted; attempt++) {
+    const response = await chrome.runtime.sendMessage<AutoDownloadHandledMessage, MessageResponse>(message).catch(() => undefined);
+    if (response?.ok) {
+      allowRecordingDeletion = true;
+      return;
+    }
   }
+  // Otherwise keep the completed state for worker recovery.
 }
 
 function stopDeletionKeepalive(): void {
@@ -1631,33 +1530,34 @@ function restoreSourceTab(): void {
   }
 }
 
-async function activateResultTab(): Promise<void> {
-  restoreSourceTabOnClose = true;
-  try {
-    const tab = await chrome.tabs.getCurrent();
-    if (typeof tab?.id === "number") {
-      await chrome.tabs.update(tab.id, { active: true });
-    }
-  } catch {
-    // The tab may already have been closed.
-  }
-}
-
 async function revealAutoDownloadFailure(): Promise<void> {
   if (!autoDownloadRecording) return;
-  await activateResultTab();
-  try {
-    await markAutoDownloadHandled();
-    allowRecordingDeletion = true;
-    startDeletionKeepalive();
-  } catch {
-    // Keep the completed state so the result can be recovered after an extension restart.
+  // Only the worker decides whether to focus a tab. Another capture may be running by now.
+  restoreSourceTabOnClose = true;
+  await markAutoDownloadHandled();
+  if (allowRecordingDeletion) startDeletionKeepalive();
+}
+
+function getResultSplitSettings(settings: Settings | undefined): Settings | undefined {
+  // Older URLs only carry autoSplit=1. New jobs include the options from the stop request.
+  if (autoSplitRecording && params.has("autoSplitMode")) {
+    return normalizeSettings({
+      enableAutoSplitRecording: true,
+      autoSplitMode: params.get("autoSplitMode"),
+      autoSplitAfterSeconds: Number(params.get("autoSplitAfterSeconds")),
+      autoSplitMaxMegabytes: Number(params.get("autoSplitMaxMegabytes")),
+      autoSplitFormat: params.get("autoSplitFormat"),
+      enableAutoDownloadSplit: params.get("enableAutoDownloadSplit") === "1",
+    });
   }
+  return settings?.enableAutoSplitRecording ? settings : undefined;
 }
 
 function clearAutomaticResultActions(): void {
+  if (backgroundResult || (!autoDownloadRecording && !autoSplitRecording)) return;
   const resultUrl = new URL(location.href);
-  for (const key of ["autoDownload", "keepOpen", "autoSplit"]) resultUrl.searchParams.delete(key);
+  for (const key of ["autoDownload", "keepOpen", "autoSplit", "autoSplitMode", "autoSplitAfterSeconds",
+    "autoSplitMaxMegabytes", "autoSplitFormat", "enableAutoDownloadSplit"]) resultUrl.searchParams.delete(key);
   history.replaceState(history.state, "", resultUrl);
 }
 
@@ -1747,7 +1647,7 @@ async function boot(): Promise<void> {
     : await loadSettings().catch(() => undefined);
   showResult ||= !backgroundResult && settings?.autoFocusResult === true;
   restoreSourceTabOnClose = showResult;
-  if (settings?.enableAutoSplitRecording) autoSplitSettings = settings;
+  autoSplitSettings = getResultSplitSettings(settings);
   if (!recordingId) {
     throw new ResultError("녹화 ID가 없습니다.");
   }
@@ -1800,10 +1700,9 @@ async function boot(): Promise<void> {
     if (parts.some(part => part.originalStreamStart !== undefined)) {
       throw new ResultError("원본 조각을 정리하지 못했습니다. 결과창에서 녹화 데이터를 확인하세요.");
     }
-    if (parts.some(part => part.startupTrimSeconds)) {
-      throw new ResultError("초반 끊김을 정리하지 못했습니다. 결과창에서 원본을 확인하고 다운로드할 수 있습니다.");
-    }
   }
+  // Consume the request before the first download, including when refresh races its acknowledgement.
+  clearAutomaticResultActions();
   const automaticSplit = await tryAutomaticSplit(autoSplitSettings);
   if (autoDownloadRecording) {
     if (!automaticSplit) {
@@ -1831,7 +1730,7 @@ async function boot(): Promise<void> {
       return;
     }
     await markAutoDownloadHandled();
-    allowRecordingDeletion = true;
+    if (resultLifetime.signal.aborted) return;
     if (!showResult) {
       const latestSettings = await loadSettings().catch(() => undefined);
       if (resultLifetime.signal.aborted) return;
@@ -1840,12 +1739,11 @@ async function boot(): Promise<void> {
         return;
       }
       showResult = true;
+      restoreSourceTabOnClose = true;
       renderParts();
-      await activateResultTab();
     }
-    startDeletionKeepalive();
+    if (allowRecordingDeletion) startDeletionKeepalive();
   }
-  if (autoDownloadRecording || autoSplitRecording) clearAutomaticResultActions();
   if (automaticSplit) setWorkStatus(`자동 분할 완료 · ${splitSegments.length}개`);
   else if (preparationStatus) setWorkStatus(preparationStatus);
   else if (autoDownloadRecording) setWorkStatus("자동 다운로드가 완료되었습니다.");
@@ -1922,6 +1820,13 @@ elements.downloadCurrentButton.addEventListener("click", () => {
 });
 
 elements.downloadOriginalButton.addEventListener("click", downloadFullRecording);
+elements.downloadBeforeRepairButton.addEventListener("click", () => {
+  void runResultJob(async () => {
+    setWorkStatus("보정 전 파일을 저장하는 중입니다.");
+    await downloadSourcesAndConfirm(getBeforeRepairDownloads());
+    setWorkStatus("보정 전 파일을 저장했습니다.");
+  }, "보정 전 파일을 저장하지 못했습니다.");
+});
 
 elements.closeButton.addEventListener("click", () => {
   restoreSourceTab();
@@ -2345,7 +2250,6 @@ void boot().catch(async (error: unknown) => {
     backup.hidden = false;
     showPreviewError("방송 원본을 MP4로 준비하지 못했습니다.");
   } else if ((autoDownloadRecording || autoSplitRecording) && recording && parts.length > 0) {
-    if (autoSplitRecording) clearAutomaticResultActions();
     renderHeader();
     if (!elements.previewVideo.hasAttribute("src")) renderParts();
     setWorkStatus(error instanceof ResultError ? error.message : autoDownloadRecording

@@ -1,7 +1,7 @@
 import { DEFAULT_MULTI_REGION_COUNT, DEFAULT_SEEK_SECONDS, DEFAULT_SETTINGS, DEFAULT_SHORTCUT_KEYS, FPS_WARNING_VIDEO_BITS_PER_SECOND, MAX_MULTI_REGION_COUNT, MAX_SEEK_SECONDS, MAX_VIDEO_BITS_PER_SECOND, MIN_MULTI_REGION_COUNT, MIN_SEEK_SECONDS, MIN_VIDEO_BITS_PER_SECOND, RECORDING_FORMAT, RECORDING_MODE, RECORDING_STATUS, type AppState, type AutoSplitMode, type Settings, type ShortcutAction } from "../shared/types.js";
 import { loadAppState, updateStoredSettings } from "../shared/storage.js";
 import { normalizeAutoSplitMode, normalizeRecordingState, normalizeRegion, normalizeRegions, normalizeSettings } from "../shared/normalize.js";
-import { UNSUPPORTED_RUNTIME_MESSAGE, type ContentCommand, type MessageResponse, type PopupCommand, type RuntimeMessage, type SettingsPatch } from "../shared/messages.js";
+import { UNSUPPORTED_RUNTIME_MESSAGE, type ContentCommand, type MessageResponse, type PopupCommand, type RecordingProgress, type RuntimeMessage, type SettingsPatch } from "../shared/messages.js";
 import { formatRecordingTimer, MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
 
 const elements = {
@@ -191,7 +191,7 @@ let appState: AppState = {
 
 let sendingCommand = false;
 let recordingTimerId: number | null = null;
-let recordingSize: { recordingId: string; bytes?: number; pending: boolean } | undefined;
+let progressRequest: { recordingId: string; pending: boolean } | undefined;
 let waitingShortcutAction: ShortcutAction | null = null;
 let storageRevision = 0;
 let resetScope: "shortcuts" | "all" = "all";
@@ -203,31 +203,24 @@ function updateRecordingTimer(): void {
     return;
   }
 
-  if (!appState.settings.showRecordingSize || !recordingId || tabId === undefined) {
-    recordingSize = undefined;
-    elements.recordingTime.textContent = formatRecordingTimer(Date.now() - startedAt);
-    return;
+  if (tabId === undefined || !recordingId) return;
+  if (progressRequest?.recordingId !== recordingId) {
+    progressRequest = { recordingId, pending: false };
+    elements.recordingTime.textContent = "시작 중";
   }
-
-  if (recordingSize?.recordingId !== recordingId) recordingSize = { recordingId, pending: false };
-  const sample = recordingSize;
-  const render = () => {
-    const text = formatRecordingTimer(Date.now() - startedAt, sample.bytes);
-    if (elements.recordingTime.textContent !== text) elements.recordingTime.textContent = text;
-  };
-  render();
-  if (sample.pending) return;
-
-  sample.pending = true;
-  void chrome.tabs.sendMessage(tabId, { type: "GET_RECORDING_SIZE", recordingId } satisfies ContentCommand)
-    .then((response: MessageResponse<number> | undefined) => {
-      if (response?.ok && response.data !== undefined) {
-        sample.bytes = response.data;
-        if (recordingSize === sample) render();
-      }
+  const request = progressRequest;
+  if (request.pending) return;
+  request.pending = true;
+  // Use the same playback-aware time as the in-player timer. Ignore late samples after a restart.
+  void chrome.tabs.sendMessage(tabId, { type: "GET_RECORDING_PROGRESS", recordingId } satisfies ContentCommand)
+    .then((response: MessageResponse<RecordingProgress> | undefined) => {
+      if (progressRequest !== request || !response?.ok || !response.data) return;
+      const { elapsedMs, bytes } = response.data;
+      const text = formatRecordingTimer(elapsedMs, appState.settings.showRecordingSize ? bytes : undefined);
+      if (elements.recordingTime.textContent !== text) elements.recordingTime.textContent = text;
     }).catch(() => {
-      // The recording tab can close between reading its state and requesting its size.
-    }).finally(() => { sample.pending = false; });
+      // The recording tab can close between reading its state and requesting progress.
+    }).finally(() => { request.pending = false; });
 }
 
 function syncRecordingTimer(): void {
@@ -237,13 +230,13 @@ function syncRecordingTimer(): void {
   }
 
   if (appState.recordingState.status !== RECORDING_STATUS.recording || !appState.recordingState.startedAt) {
-    recordingSize = undefined;
+    progressRequest = undefined;
     updateRecordingTimer();
     return;
   }
 
   updateRecordingTimer();
-  recordingTimerId = window.setInterval(updateRecordingTimer, MILLISECONDS_PER_SECOND);
+  recordingTimerId = window.setInterval(updateRecordingTimer, MILLISECONDS_PER_SECOND / 10);
 }
 
 function showError(message = ""): void {
@@ -324,7 +317,7 @@ function renderState(): void {
   elements.recordToggleButton.textContent = isRegionRecording ? "영역 정지" : "영역 녹화";
   elements.recordToggleButton.classList.toggle("primary", false);
   elements.recordToggleButton.classList.toggle("secondary", true);
-  elements.recordToggleButton.classList.toggle("recording", isRegionRecording);
+  elements.recordToggleButton.classList.toggle("recording", isRegionRecording && !!appState.recordingState.startedAt);
   const showFullRecordButton = appState.settings.enableFullRecordButton || isFullRecording;
   elements.fullRecordToggleButton.hidden = !showFullRecordButton;
   elements.fullScreenshotButton.hidden = !appState.settings.enableFullScreenshotButton;
@@ -570,11 +563,6 @@ elements.recordToggleButton.addEventListener("click", () => {
     const response = await sendCommand<{ recordingId: string }>({ type: "START_RECORDING" });
     if (!response.ok) {
       window.alert(response.error);
-      return;
-    }
-
-    if (response.data?.recordingId) {
-      appState.recordingState.recordingId = response.data.recordingId;
     }
   });
 });

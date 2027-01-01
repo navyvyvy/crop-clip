@@ -1,4 +1,5 @@
 import { stopRecordingStream, releaseDirectRecordingCapture, releaseDirectRecordingRecorder, requestDirectPartStop, type DirectRecordingSession } from "./recording_session.js";
+import * as recordingTime from "../shared/recording_time.js";
 import { getVideoStream } from "./player_capture.js";
 import { createVideoFrameCapture, getNextRecordingFrameDeadline } from "./frame_capture.js";
 import { canUseSoftwareRecording, prepareSoftwareRecorder } from "./software_recording.js";
@@ -7,7 +8,7 @@ import { computeDirectLayout, scaleLayout, type DirectCrop, type DirectCropPlace
 import type { PlayerRecordingState } from "./player_state.js";
 import { getRegionLimit } from "../shared/normalize.js";
 import { MAX_ORIGINAL_STREAM_SECONDS, MILLISECONDS_PER_SECOND, SECONDS_PER_MINUTE } from "../shared/time_range.js";
-import { HEVC_MP4_MIME_TYPES, RECORDING_FORMAT, RECORDING_MIME_CANDIDATES, STANDARD_RECORDING_FRAME_RATE, HIGH_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, STARTUP_TRIM_MIN_SECONDS, STARTUP_TRIM_MAX_SECONDS, WEBM_REPAIR_MIN_GAP_SECONDS, WEBM_REPAIR_MIN_OPENING_SECONDS, type RegionSelection, type Settings } from "../shared/types.js";
+import { HEVC_MP4_MIME_TYPES, RECORDING_FORMAT, RECORDING_MIME_CANDIDATES, STANDARD_RECORDING_FRAME_RATE, HIGH_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, STARTUP_TRIM_MIN_SECONDS, STARTUP_TRIM_MAX_SECONDS, type RegionSelection, type Settings } from "../shared/types.js";
 import type { ContentCommand, MessageResponse, RuntimeMessage } from "../shared/messages.js";
 
 const CHUNK_INDEX_DIGITS = 6;
@@ -19,7 +20,7 @@ const ACTIVE_BACKLOG_WRITE_INTERVAL_MS = Math.ceil(MILLISECONDS_PER_SECOND / STA
 const MAX_PENDING_RECORDING_BYTES = 64 * 1024 * 1024;
 const CHECKPOINT_REPLY_TIMEOUT_MS = 15_000;
 const FINALIZE_REPLY_TIMEOUT_MS = 30_000;
-const ORIGINAL_START_WINDOW_MS = 350;
+const ORIGINAL_START_WINDOW_MS = 150;
 
 type RecordingStatus = Readonly<Pick<DirectRecordingSession, "recordingId" | "startedAt" | "stopRequested" | "recordedBytes">>;
 
@@ -78,6 +79,7 @@ export function createRecordingController({
   handleDetachedPlayer, sendRuntimeMessage, showPlayerFeedback, syncRecordingCommandButtons, loadState, renderRecordingState,
 }: RecordingControllerOptions) {
   let directSession: DirectRecordingSession | null = null;
+  const saving = new Map<string, boolean>();
   let savedFirstScreenRecording = false;
 
   function readBlobAsDataUrl(blob: Blob, signal: AbortSignal): Promise<string> {
@@ -107,24 +109,27 @@ export function createRecordingController({
     return ranges;
   }
 
-  function queueDirectChunkCheckpoint(session: DirectRecordingSession, blob: Blob): void {
+  function queueDirectChunkCheckpoint(session: DirectRecordingSession, blob: Blob, originalSavedThrough?: number): void {
     if (session.cancelRequested || session.checkpointError) {
       return;
     }
 
-    session.pendingChunks.push({ blob, capturedAt: Date.now() });
+    const capturedAt = Date.now();
+    // Recovery can stop at this chunk even when later pauses were already reported.
+    const pausedMs = session.originalStreamStart === undefined
+      ? recordingTime.pausedDurationMs(session, session.endedAt ?? capturedAt) : undefined;
+    session.pendingChunks.push({ blob, capturedAt, pausedMs, originalSavedThrough });
     session.recordedBytes += blob.size;
     session.pendingBytes += blob.size;
     if (session.pendingBytes >= MAX_PENDING_RECORDING_BYTES && !session.stopRequested) {
-      session.stopRequested = true;
-      requestDirectPartStop(session);
+      void stopAndSaveRecording(session).catch(ignoreRecordingRejection);
       showPlayerFeedback("저장이 지연되어 녹화를 종료했습니다. 녹화한 내용은 계속 저장합니다.", 8_000);
     }
     flushDirectCheckpoints(session);
   }
 
   function flushDirectCheckpoints(session: DirectRecordingSession): void {
-    if (!session.originalProbe && !session.checkpointSaving && session.pendingChunks.length) {
+    if (!session.confirmFirstFrame && !session.originalProbe && !session.checkpointSaving && session.pendingChunks.length) {
       session.checkpointSaving = true;
       session.checkpointSaveChain = saveDirectCheckpoints(session);
     }
@@ -156,12 +161,13 @@ export function createRecordingController({
   async function saveDirectCheckpoints(session: DirectRecordingSession): Promise<void> {
     try {
       const baseName = session.baseName ??= buildBaseName(session.createdAt);
-      // An unsuccessful original probe can release several seconds of screen video at once.
-      let backlogChunks = session.originalStreamFallback && session.pendingChunks.length > 1 ? session.pendingChunks.length : 0;
+      // Keep pacing new chunks that arrive while a failed original probe's backlog
+      // drains. Once the queue empties the next save starts at normal speed.
+      let drainingBacklog = false;
       while (session.pendingChunks.length > 0 && !session.cancelRequested) {
-        const { blob, capturedAt } = session.pendingChunks.shift()!;
-        const paceBacklog = backlogChunks > 0 && !session.stopRequested && !document.hidden;
-        if (backlogChunks > 0) backlogChunks--;
+        drainingBacklog ||= session.originalStreamFallback === true && session.pendingChunks.length > 1;
+        const { blob, capturedAt, pausedMs, originalSavedThrough } = session.pendingChunks.shift()!;
+        const paceBacklog = drainingBacklog && !session.stopRequested && !document.hidden;
         const maxBytes = paceBacklog ? MAX_ACTIVE_BACKLOG_SLICE_BYTES : MAX_RECORDING_MESSAGE_BLOB_BYTES;
         const ranges = getRecordingChunkSliceRanges(blob.size, maxBytes);
         for (const [rangeIndex, range] of ranges.entries()) {
@@ -189,6 +195,8 @@ export function createRecordingController({
               baseName,
               createdAt: session.createdAt,
               capturedAt,
+              pausedMs,
+              originalSavedThrough,
               completesBlob: rangeIndex === ranges.length - 1,
               frameRate: firstScreenChunk
                 ? session.settings.enable60fps ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE
@@ -213,8 +221,7 @@ export function createRecordingController({
     } catch (error) {
       if (!session.cancelRequested) {
         session.checkpointError ??= error instanceof Error ? error : new Error("녹화 체크포인트를 저장하지 못했습니다.");
-        session.stopRequested = true;
-        requestDirectPartStop(session);
+        if (!session.stopRequested) void stopAndSaveRecording(session).catch(ignoreRecordingRejection);
       }
     } finally {
       session.pendingChunks.length = 0;
@@ -230,15 +237,23 @@ export function createRecordingController({
     }
   }
 
+  function recordingMetadata(session: DirectRecordingSession) {
+    return {
+      pausedMs: recordingTime.pausedDurationMs(session, session.endedAt ?? Date.now()) || undefined,
+      startupTrimSeconds: session.startupTrimSeconds,
+      inspectStartup: session.inspectStartup,
+      repairVideoGaps: session.repairVideoGaps,
+      // The confirmed last fragment supersedes this stop position on finalization.
+      originalStreamEnd: session.originalStreamEnd ?? session.originalPosition?.(),
+    };
+  }
+
   async function finalizeDirectRecording(session: DirectRecordingSession): Promise<void> {
     const response = await sendCheckpointMessage({
       type: "FINALIZE_RECORDING",
       recordingId: session.recordingId,
       endedAt: session.endedAt ?? Date.now(),
-      startupTrimSeconds: session.startupTrimSeconds,
-      inspectStartup: session.inspectStartup,
-      repairVideoGaps: session.repairVideoGaps,
-      originalStreamEnd: session.originalStreamEnd,
+      ...recordingMetadata(session),
     }, AbortSignal.any([session.checkpointAbort.signal, AbortSignal.timeout(FINALIZE_REPLY_TIMEOUT_MS)]));
     if (!response.ok) {
       // Let finishDirectRecording route this failure through checkpoint recovery too.
@@ -268,6 +283,13 @@ export function createRecordingController({
 
   function failDirectRecordingSession(session: DirectRecordingSession, error: Error): void {
     if (session.cancelRequested) return;
+    // Keep accepted chunks and the final data event on a capture failure.
+    // A failed writer or finalization instead recovers the persisted prefix.
+    if (!session.finishing && session.recorder && !session.checkpointError && (directSession === session || session.handoff)) {
+      session.captureError ??= error;
+      if (!session.stopRequested) void stopAndSaveRecording(session).catch(ignoreRecordingRejection);
+      return;
+    }
     abortDirectRecordingSession(session);
     void sendRuntimeMessage({ type: "RECORDING_ERROR", recordingId: session.recordingId, error: error.message })
       .then(response => {
@@ -277,6 +299,12 @@ export function createRecordingController({
   }
 
   async function finishDirectRecording(session: DirectRecordingSession): Promise<void> {
+    if (session.finishing || session.cancelRequested) return;
+    session.finishing = true;
+    if (directSession === session && !session.handoff) {
+      // This includes native stop events, a live-stream limit and a lost connection.
+      void beginRecordingHandoff(session).catch(ignoreRecordingRejection);
+    }
     releaseDirectRecordingCapture(session);
     releaseDirectRecordingRecorder(session);
     try {
@@ -290,6 +318,10 @@ export function createRecordingController({
         return;
       }
       if (session.checkpointError) throw session.checkpointError;
+      if (session.captureError) {
+        if (!session.checkpointIndex) throw session.captureError;
+        showPlayerFeedback("녹화가 중단되어 받은 구간까지 저장합니다.", 8_000);
+      }
       await finalizeDirectRecording(session);
     } catch (error) {
       failDirectRecordingSession(session, error instanceof Error ? error : new Error("녹화 결과를 저장하지 못했습니다."));
@@ -301,8 +333,7 @@ export function createRecordingController({
       return;
     }
 
-    session.stopRequested = true;
-    requestDirectPartStop(session);
+    void stopDirectRecording(session.recordingId).catch(ignoreRecordingRejection);
   }
 
   function watchDirectRecordingSource(session: DirectRecordingSession): void {
@@ -311,9 +342,33 @@ export function createRecordingController({
     const stop = () => stopDirectRecordingAfterSourceChange(session);
     const sourceTracks = session.sourceStream?.getTracks() ?? [];
     const events = ["ended", "loadstart", "emptied"];
+    const pause = () => {
+      if (session.stopRequested || session.cleanedUp || session.pausedAt !== undefined) return;
+      session.pausedAt = Date.now();
+      session.originalProbe?.abort();
+      if (session.recorder?.state === "recording") session.recorder.pause();
+    };
+    const resume = () => {
+      if (session.stopRequested || session.cleanedUp || video.paused || session.pausedAt === undefined) return;
+      const at = Date.now();
+      session.pausedMs = recordingTime.pausedDurationMs(session, at);
+      session.pausedAt = undefined;
+      const recorder = session.recorder;
+      if (recorder?.state === "paused") {
+        if ("dispose" in recorder) recorder.resume(at, recordingTime.screenElapsedMs(session, at));
+        else recorder.resume();
+      }
+    };
+    session.resumeOnFrame = resume;
+    video.addEventListener("pause", pause);
+    video.addEventListener("waiting", pause);
+    video.addEventListener("playing", resume);
     events.forEach(event => video.addEventListener(event, stop));
     sourceTracks.forEach((track) => track.addEventListener("ended", stop));
     session.sourceChangeCleanup = () => {
+      video.removeEventListener("pause", pause);
+      video.removeEventListener("waiting", pause);
+      video.removeEventListener("playing", resume);
       events.forEach(event => video.removeEventListener(event, stop));
       sourceTracks.forEach((track) => track.removeEventListener("ended", stop));
     };
@@ -333,7 +388,7 @@ export function createRecordingController({
     const useSoftware = preferSoftware && session.mimeType.includes("avc1")
       && session.canvas?.width === 1920 && session.canvas.height === 1080;
     const software = useSoftware ? await prepareSoftwareRecorder(output, 1920, 1080, session.extension,
-      session.settings.videoBitsPerSecond, session.checkpointAbort.signal) : null;
+      session.settings.videoBitsPerSecond, session.checkpointAbort.signal, !session.video?.sinkId) : null;
     if (!software && preferSoftware && !session.cancelRequested && requiresHardwareDiscovery(session.mimeType, session.extension, useHevc)) {
       await checkDirectRecordingEncoder();
     }
@@ -356,11 +411,24 @@ export function createRecordingController({
         ...(session.stabilizeStartup ? { videoKeyFrameIntervalDuration: MILLISECONDS_PER_SECOND } : {}),
       });
       session.recorder = recorder;
+      if (!software || (session.firstFrameAt !== undefined && session.firstFrameAt < software.captureStartedAt)) {
+        session.firstFrameAt = software?.captureStartedAt;
+        session.firstFramePosition = undefined;
+        session.pausedMs = 0;
+      }
+      const confirmStart = () => {
+        session.confirmFirstFrame = undefined;
+        markDirectRecordingStarted(session, session.firstFrameAt);
+        // Native audio may have arrived before the first picture fixed createdAt.
+        if (session.pendingChunks.length) flushDirectCheckpoints(session);
+        if (session.startedAt && !session.stopRequested && !session.cancelRequested) onStarted?.();
+      };
       recorder.onstart = () => {
         recorder.onstart = null;
         session.mimeType = recorder.mimeType || session.mimeType;
-        markDirectRecordingStarted(session);
-        if (session.startedAt && !session.stopRequested && !session.cancelRequested) onStarted?.();
+        // Audio can trigger onstart before the player supplies a video frame.
+        if (session.firstFrameAt !== undefined) confirmStart();
+        else session.confirmFirstFrame = confirmStart;
       };
 
       recorder.ondataavailable = (event: { data: Blob }) => {
@@ -381,7 +449,13 @@ export function createRecordingController({
       };
       recorder.onstop = () => session.finishAfterStop?.();
 
-      recorder.start(MILLISECONDS_PER_SECOND);
+      if (software) {
+        software.ongap = () => { session.repairVideoGaps = true; };
+        software.start(session.firstFrameAt);
+      } else {
+        recorder.start(MILLISECONDS_PER_SECOND);
+      }
+      if (session.pausedAt !== undefined && recorder.state === "recording") recorder.pause();
     } catch (error) {
       if (software) return retryWithNativeRecorder();
       if (useHevc) return retryWithDefaultCodec();
@@ -443,6 +517,7 @@ export function createRecordingController({
       checkpointSaving: false,
       checkpointAbort: new AbortController(),
       createdAt: Date.now(),
+      pausedMs: 0,
       stopRequested: false,
       cancelRequested: false,
       cleanedUp: false,
@@ -478,9 +553,19 @@ export function createRecordingController({
       return;
     }
     if (command.playback && command.playback.src !== src) return;
-    const startTime = video.currentTime;
+    const now = Date.now();
+    const requestedAt = bufferedOnly ? command.playback?.requestedAt : fallback.startedAt;
+    const position = bufferedOnly ? command.playback?.position : fallback.firstFramePosition;
+    const elapsed = requestedAt === undefined ? Infinity : (now - requestedAt) / MILLISECONDS_PER_SECOND;
+    // A seek or source change during setup invalidates the earlier playback position.
+    const continuous = position !== undefined && elapsed >= 0 && elapsed < 3
+      && Math.abs(video.currentTime - (position + elapsed * video.playbackRate)) < 0.25;
+    // The fallback already owns the beginning. A newer original would silently
+    // discard those frames while keeping the earlier timer and filename.
+    if (!bufferedOnly && !continuous) return;
+    const startTime = continuous ? position : video.currentTime;
     const playbackResolution = { width: video.videoWidth, height: video.videoHeight };
-    const startedAt = Date.now();
+    const startedAt = continuous ? requestedAt : now;
     if (!Number.isFinite(startTime) || startTime < 0) return;
     const abortOnSeek = () => probe.abort();
     video.addEventListener("seeking", abortOnSeek);
@@ -503,7 +588,7 @@ export function createRecordingController({
     }
 
     if (directSession !== fallback || fallback.stopRequested || fallback.cancelRequested || probe.signal.aborted) return;
-    if (video.currentSrc !== src || video.seeking || (bufferedOnly && video.paused)) return;
+    if (video.currentSrc !== src || video.seeking || video.paused) return;
     const session = createRecordingSession(command, video, "video/mp4", "mp4");
     session.startedAt = fallback.startedAt;
     session.createdAt = fallback.createdAt;
@@ -513,6 +598,7 @@ export function createRecordingController({
     let end: number | undefined;
     let lastPlaybackTime = video.currentTime;
     const updatePlaybackTime = () => { if (!video.seeking && video.currentSrc === src) lastPlaybackTime = video.currentTime; };
+    session.originalPosition = () => end ?? ((video.currentSrc === src && !video.seeking ? video.currentTime : lastPlaybackTime) - offset);
     session.stopOriginalStream = () => {
       const position = video.currentSrc === src && !video.seeking ? Math.max(video.currentTime, lastPlaybackTime) : lastPlaybackTime;
       end ??= Math.max(start + 1 / STANDARD_RECORDING_FRAME_RATE, position - offset);
@@ -532,8 +618,8 @@ export function createRecordingController({
     directSession = session;
     markDirectRecordingStarted(session, startedAt);
     let saved = false;
-    void source.record(async blob => {
-      queueDirectChunkCheckpoint(session, blob);
+    void source.record(async (blob, savedThrough) => {
+      queueDirectChunkCheckpoint(session, blob, savedThrough);
       await session.checkpointSaveChain;
       if (session.checkpointError) throw session.checkpointError;
       saved = true;
@@ -567,7 +653,7 @@ export function createRecordingController({
       }
       if (!session.stopRequested) {
         const format = session.extension === "webm" ? "WebM" : "MP4";
-        showPlayerFeedback(`원본을 찾지 못해 화면 녹화 중입니다 · ${format}`, 8_000);
+        showPlayerFeedback(`원본을 찾지 못해 화면으로 저장합니다 · ${format}`);
       }
     }).catch(ignoreRecordingRejection).finally(() => {
       if (session.originalProbe !== probe) return;
@@ -577,7 +663,7 @@ export function createRecordingController({
   }
 
   async function startDirectRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>): Promise<MessageResponse> {
-    if (directSession) {
+    if (directSession && !directSession.stopRequested) {
       cancelDirectRecordingSession(directSession);
     }
 
@@ -586,39 +672,38 @@ export function createRecordingController({
       return { ok: false, error: "재생 중인 영상을 찾지 못했습니다." };
     }
 
-    if (!await waitForCurrentVideoFrame(video)) {
-      return { ok: false, error: "영상 프레임이 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요." };
-    }
-
-    if (!command.settings.allowMutedRecording && (video.muted || video.volume === 0)) {
-      return { ok: false, error: "영상이 음소거되어 녹화할 수 없습니다." };
-    }
-
-    if (!command.fullPlayer || !command.settings.enableOriginalStreamRecording) return startScreenRecording(command, video);
-
     const pending = createRecordingSession(command, video, "video/mp4", "mp4");
-    const probe = pending.originalProbe = new AbortController();
     directSession = pending;
     try {
-      await startOriginalRecording(command, video, pending, probe, true);
-      if (directSession !== pending && directSession?.recordingId === pending.recordingId) {
-        if (!directSession.stopRequested) showPlayerFeedback("원본 저장 중");
-        return { ok: true };
+      if (!await waitForCurrentVideoFrame(video)) {
+        return { ok: false, error: "영상 프레임이 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요." };
       }
       if (pending.cancelRequested) return { ok: false, error: "녹화 시작이 취소되었습니다." };
-      probe.abort();
+      if (!command.settings.allowMutedRecording && (video.muted || video.volume === 0)) {
+        return { ok: false, error: "영상이 음소거되어 녹화할 수 없습니다." };
+      }
+      if (command.fullPlayer && command.settings.enableOriginalStreamRecording) {
+        const probe = pending.originalProbe = new AbortController();
+        await startOriginalRecording(command, video, pending, probe, true);
+        if (directSession !== pending && directSession?.recordingId === pending.recordingId) {
+          if (!directSession.stopRequested) showPlayerFeedback("원본 저장 중");
+          return { ok: true };
+        }
+        if (pending.cancelRequested) return { ok: false, error: "녹화 시작이 취소되었습니다." };
+        probe.abort();
+      }
       return await startScreenRecording(command, video, pending);
     } finally {
-      if (directSession === pending && !pending.recorder) cancelDirectRecordingSession(pending);
+      if (directSession === pending && !pending.outputStream) cancelDirectRecordingSession(pending);
     }
   }
 
-  async function startScreenRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, pending?: DirectRecordingSession): Promise<MessageResponse> {
-    const originalProbe = pending ? new AbortController() : undefined;
+  async function startScreenRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, pending: DirectRecordingSession): Promise<MessageResponse> {
+    const originalProbe = pending.originalProbe ? new AbortController() : undefined;
     const sourceUsesHevc = command.settings.recordingCodec === "hevc" && playbackUsesHevc(video);
     const preferSoftware = Boolean(command.fullPlayer) && canUseSoftwareRecording(video, command.settings);
     const mime = await prepareDirectRecordingEncoder(command.settings, sourceUsesHevc, preferSoftware);
-    if (pending?.cancelRequested) return { ok: false, error: "녹화 시작이 취소되었습니다." };
+    if (pending.cancelRequested) return { ok: false, error: "녹화 시작이 취소되었습니다." };
     if (sourceUsesHevc && !mime.hevc) {
       showPlayerFeedback("이 환경에서 H.265 인코딩을 지원하지 않아 기본 코덱으로 녹화합니다.", 8_000);
     }
@@ -640,10 +725,12 @@ export function createRecordingController({
 
     let context: CanvasRenderingContext2D | null = null;
 
+    const frameRate = command.settings.enable60fps ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE;
+    const frameInterval = MILLISECONDS_PER_SECOND / frameRate;
     // Keep cropped MP4 on a canvas track for Chromium's fallback encoder.
     const useFrameCapture = crops.length === 1 && (mime.extension !== RECORDING_FORMAT.mp4 || command.fullPlayer);
     const frameCapture = useFrameCapture
-      ? createVideoFrameCapture(video, handleVideoFrameError.bind(null, command.recordingId))
+      ? createVideoFrameCapture(video, handleVideoFrameError.bind(null, command.recordingId), frameInterval)
       : null;
     const paintCanvas = (placements: DirectCropPlacement[]) => {
       context ??= canvas.getContext("2d", { alpha: false, desynchronized: true });
@@ -655,17 +742,19 @@ export function createRecordingController({
       }
       return canvas;
     };
-    const paintPlacements = (placements: DirectCropPlacement[], frameReported = true) => {
+    const paintPlacements = (placements: DirectCropPlacement[], frameReported = true, recorder?: DirectRecordingSession["recorder"]) => {
       if (frameCapture) {
-        return frameCapture.paint(() => paintCanvas(placements), frameReported);
+        const crop = placements[0]?.crop;
+        const allowDirectFrame = (recorder ? "dispose" in recorder : preferSoftware) && command.fullPlayer && video.playbackRate === 1
+          && crop?.x === 0 && crop.y === 0 && crop.width === output.width && crop.height === output.height
+          && video.videoWidth === output.width && video.videoHeight === output.height;
+        return frameCapture.paint(() => paintCanvas(placements), frameReported, allowDirectFrame);
       }
       canvasTrack?.requestFrame();
       paintCanvas(placements);
       return true;
     };
 
-    const frameRate = command.settings.enable60fps ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE;
-    const frameInterval = MILLISECONDS_PER_SECOND / frameRate;
     const manualCanvasCapture = typeof CanvasCaptureMediaStreamTrack !== "undefined"
       && typeof CanvasCaptureMediaStreamTrack.prototype.requestFrame === "function";
     const canvasStream = frameCapture?.stream ?? canvas.captureStream(manualCanvasCapture ? 0 : frameRate);
@@ -679,7 +768,9 @@ export function createRecordingController({
       canvas.height = 0;
     };
     try {
-      paintPlacements(layout.placements);
+      // A software frame sent here can sit in the opening queue before audio
+      // is attached. Only drawFrame may submit it and mark its capture time.
+      if (!video.paused && !(preferSoftware && frameCapture)) paintPlacements(layout.placements);
     } catch {
       releaseOutput();
       return { ok: false, error: "녹화 화면을 준비하지 못했습니다." };
@@ -713,8 +804,9 @@ export function createRecordingController({
     let lastStartupMediaTime = video.currentTime;
 
     const drawFrame = (fromVideoCallback = false) => {
-      if (startupStartedAt !== undefined && (video.paused || video.seeking)) startupStartedAt = undefined;
-      if (video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false;
+      if (startupStartedAt !== undefined && (video.paused || video.seeking || session.pausedAt !== undefined)) startupStartedAt = undefined;
+      if (video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || session.cleanedUp) return false;
+      if ((session.pausedAt !== undefined || session.startOnFrame) && !fromVideoCallback && video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return false;
       const frame = video.getVideoPlaybackQuality?.().totalVideoFrames;
       const frameReported = fromVideoCallback || frame === undefined || frame !== lastPaintedFrame;
       // Native capture can check the actual frame when the display counter lags.
@@ -736,12 +828,20 @@ export function createRecordingController({
         }
       }
       try {
-        if (!paintPlacements(session.placements, frameReported)) return false;
+        session.resumeOnFrame?.();
+        session.startOnFrame?.();
+        if (!paintPlacements(session.placements, frameReported, session.recorder)) return false;
       } catch (error) {
         failDirectRecordingSession(session, error instanceof Error ? error : new Error("녹화 프레임을 준비하지 못했습니다."));
         return false;
       }
       lastPaintedFrame = frame ?? -1;
+      if (!session.startedAt && session.firstFrameAt === undefined
+        && (session.recorder?.state === "recording" || (!session.recorder && session.collectingOpening))) {
+        session.firstFrameAt = Date.now();
+        session.firstFramePosition = video.currentTime;
+        session.confirmFirstFrame?.();
+      }
       if (startupStartedAt !== undefined) {
         const now = performance.now();
         const elapsedSeconds = (now - startupStartedAt) / MILLISECONDS_PER_SECOND;
@@ -761,7 +861,9 @@ export function createRecordingController({
       return true;
     };
 
-    const session = Object.assign(pending ?? createRecordingSession(command, video, mime.mimeType, mime.extension), {
+    const session: DirectRecordingSession = Object.assign(pending, {
+      fullPlayer: command.fullPlayer,
+      collectingOpening: false,
       mimeType: mime.mimeType,
       extension: mime.extension,
       originalStreamFallback: originalProbe ? true : undefined,
@@ -777,19 +879,27 @@ export function createRecordingController({
 
     directSession = session;
     try {
-      if (stabilizeStartup) startupStartedAt = lastStartupFrameAt = performance.now();
+      watchDirectRecordingSource(session);
+      const start = () => {
+        session.startOnFrame = undefined;
+        session.collectingOpening = preferSoftware;
+        if (stabilizeStartup) startupStartedAt = lastStartupFrameAt = performance.now();
+        return startDirectPart(session, mime.hevc, originalProbe ? () => tryOriginalRecording(command, video, session, originalProbe) : undefined, preferSoftware);
+      };
       const useVideoCallbacks = typeof video.requestVideoFrameCallback === "function";
       const drawingStartedAt = performance.now();
       let lastVideoCallbackAt = drawingStartedAt;
       let lastPaintAt = lastVideoCallbackAt;
+      let pausedMs = session.pausedMs;
       let nextDrawAt: number | undefined;
       let previousMediaTime = -Infinity;
       let previousPlaybackRate = 0;
       const recordFrame = (now: number) => {
-        if (session.extension === RECORDING_FORMAT.webm && now - lastPaintAt >= WEBM_REPAIR_MIN_GAP_SECONDS * MILLISECONDS_PER_SECOND
-          && lastPaintAt - drawingStartedAt >= WEBM_REPAIR_MIN_OPENING_SECONDS * MILLISECONDS_PER_SECOND) {
+        if (pausedMs === session.pausedMs && !session.repairVideoGaps && recordingTime.isRecordingGap(
+          recordingTime.screenDurationMs(drawingStartedAt, lastPaintAt, session.pausedMs) / MILLISECONDS_PER_SECOND, (now - lastPaintAt) / MILLISECONDS_PER_SECOND)) {
           session.repairVideoGaps = true;
         }
+        pausedMs = session.pausedMs;
         lastPaintAt = now;
       };
       const drawOnVideoFrame: VideoFrameRequestCallback = (now, { mediaTime }) => {
@@ -819,8 +929,18 @@ export function createRecordingController({
           recordFrame(now);
         }
       }, Math.round(frameInterval));
-      await startDirectPart(session, mime.hevc, originalProbe ? () => tryOriginalRecording(command, video, session, originalProbe) : undefined, preferSoftware);
-      watchDirectRecordingSource(session);
+      if (video.paused || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+        // A paused player may have a displayable frame, but there is no recording
+        // clock yet. Leave the command responsive and arm both tracks together.
+        session.startOnFrame = () => {
+          void start().catch(error => failDirectRecordingSession(session, error));
+        };
+      } else {
+        await start();
+      }
+      if (session.cancelRequested && directSession?.recordingId !== command.recordingId) {
+        return { ok: false, error: "녹화 시작이 취소되었습니다." };
+      }
       await syncStartedRecording(session);
       return { ok: true };
     } catch (error) {
@@ -836,17 +956,58 @@ export function createRecordingController({
       return { ok: true };
     }
     if (!session) {
+      if (recordingId && saving.has(recordingId)) return { ok: true };
       return { ok: false, error: "진행 중인 녹화가 없습니다." };
     }
-    if (!session.startedAt && !session.recorder && !session.stopOriginalStream) {
-      cancelDirectRecordingSession(session);
+    if (session.handoff) {
+      await session.handoff;
       return { ok: true };
     }
+    if (!session.startedAt && !session.recorder && !session.stopOriginalStream) {
+      // A deferred start can already have acknowledged START_DIRECT_RECORDING.
+      // Drop our local reference before the background's cancellation callback.
+      cancelDirectRecordingSession(session);
+      return sendRuntimeMessage({ type: "CANCEL_RECORDING", recordingId: session.recordingId });
+    }
 
-    session.stopRequested = true;
-    requestDirectPartStop(session);
-    await session.finishPromise;
+    await stopAndSaveRecording(session);
     return { ok: true };
+  }
+
+  function stopAndSaveRecording(session: DirectRecordingSession): Promise<void> {
+    if (session.handoff) return session.handoff;
+    const handoff = beginRecordingHandoff(session);
+    try {
+      requestDirectPartStop(session);
+    } catch (error) {
+      session.captureError ??= error instanceof Error ? error : new Error("녹화 종료 중 오류가 발생했습니다.");
+      void finishDirectRecording(session);
+    }
+    return handoff;
+  }
+
+  function beginRecordingHandoff(session: DirectRecordingSession): Promise<void> {
+    if (session.handoff) return session.handoff;
+    session.stopRequested = true;
+    session.endedAt ??= Date.now();
+    const id = session.recordingId;
+    saving.set(id, session.fullPlayer ?? true);
+    const finished = session.finishPromise.finally(() => {
+      saving.delete(id);
+      syncRecordingCommandButtons();
+    });
+    void finished.catch(ignoreRecordingRejection);
+    // The old handlers keep their session until the final blob is committed.
+    // If persisting the handoff fails, stay attached and use normal recovery.
+    session.handoff = Promise.race([finished.then(() => undefined), sendRuntimeMessage({
+      type: "RECORDING_STOPPING", recordingId: id, endedAt: session.endedAt, metadata: recordingMetadata(session),
+    }).catch(() => undefined)]).then(detached => {
+      if (!detached?.ok) return finished;
+      if (directSession === session) directSession = null;
+      void finished.catch(() => showPlayerFeedback("이전 녹화 저장에 실패해 복구를 시도합니다.", 8_000));
+      return undefined;
+    });
+    return session.handoff;
   }
 
   async function cancelDirectRecording(recordingId?: string): Promise<MessageResponse> {
@@ -854,7 +1015,7 @@ export function createRecordingController({
     if (!session) {
       return { ok: true };
     }
-    if (recordingId && session.recordingId !== recordingId) {
+    if (session.handoff || (recordingId && session.recordingId !== recordingId)) {
       return { ok: true };
     }
 
@@ -866,8 +1027,21 @@ export function createRecordingController({
     if (directSession && (!video || directSession.video === video)) stopDirectRecordingAfterSourceChange(directSession);
   }
 
+  function getRecordingElapsedMs(): number | undefined {
+    const session = directSession;
+    if (!session || session.startedAt === undefined) return undefined;
+    if (session.originalPosition && session.originalStreamStart !== undefined) {
+      const limit = session.settings.originalStreamUnlimited ? Infinity : MAX_ORIGINAL_STREAM_SECONDS;
+      return recordingTime.originalDurationMs(session.originalStreamStart, session.originalPosition(), limit);
+    }
+    return recordingTime.screenElapsedMs(session, session.endedAt ?? Date.now());
+  }
+
   return {
     getDirectRecording: (): RecordingStatus | null => directSession,
+    getRecordingElapsedMs,
+    hasRecording: (id: string) => directSession?.recordingId === id || saving.has(id),
+    isSaving: (full: boolean) => (!directSession || directSession.stopRequested) && [...saving.values()].includes(full),
     checkDirectRecordingEncoder,
     prepareDirectRecordingEncoder,
     playbackUsesHevc,

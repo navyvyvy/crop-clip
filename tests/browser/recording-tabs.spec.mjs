@@ -1,5 +1,4 @@
 import { test, expect, prepareVideo } from './fixtures.mjs';
-import { STARTUP_TRIM_MAX_SECONDS } from '../../dist/shared/types.js';
 
 test('other tabs lock all recording controls and unlock after the owner stops', async ({ extension }) => {
   test.setTimeout(180000);
@@ -201,16 +200,13 @@ test('other tabs lock all recording controls and unlock after the owner stops', 
     const result = await opened;
     await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30000 });
     await expect(result.locator('#split-button')).toBeEnabled({ timeout: 30000 });
-    const startupTrimmed = mode === 'full' && (await result.locator('#split-status').textContent()) === '녹화 초반의 끊긴 구간을 제외했습니다.';
-    // The cut can advance to the next keyframe, up to 1.25 seconds past the detected stall.
-    const trimAllowance = startupTrimmed ? STARTUP_TRIM_MAX_SECONDS + 1.25 : 0;
     const removedGapSeconds = await result.evaluate(async () => {
       const { getPartsByRecordingId } = await import('/shared/idb.js');
       const id = new URL(location.href).searchParams.get('id');
       const parts = await getPartsByRecordingId(id);
       return parts.reduce((seconds, part) => seconds + (part.removedVideoGapSeconds ?? 0), 0);
     });
-    await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeGreaterThan(32 - trimAllowance - removedGapSeconds);
+    await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeGreaterThan(32 - removedGapSeconds);
     await expect.poll(async () => (await state()).status).toBe('idle');
     if (mode === 'full') {
       expect(await storedRegions()).toEqual({ region: null, regions: [] });

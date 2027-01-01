@@ -80,13 +80,14 @@ for (const [autoFocusResult, enableAutoSplitRecording] of [[true, true], [true, 
     let state = { status: "completed", recordingId: "saved", tabId: 7 };
     const created = [];
     const offscreen = [];
+    const split = { autoSplitMode: 'interval', autoSplitAfterSeconds: 45, autoSplitMaxMegabytes: 80, autoSplitFormat: 'mp4', enableAutoDownloadSplit: false };
     const open = new Function("chrome", "loadAppState", "loadRecordingState", "saveRecordingState", `
       const RECORDING_STATUS = { completed: 'completed', idle: 'idle' }, RESULT_TAB_RETRY_ALARM = 'retry';
       const RESULT_TAB_CREATE_ATTEMPTS = 3, RESULT_TAB_RETRY_DELAY_MS = 200, RESULT_TAB_RETRY_ALARM_DELAY_MINUTES = 0.5;
       let launchedResultTab;
       const delay = async () => {}, scheduleRecordingDeletion = async () => {}, ok = () => ({ ok: true });
       ${ts.transpile(file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'findRecordingResultTab').getText(file), { target: ts.ScriptTarget.ES2022 })}
-      ${ts.transpile(file.statements.filter(node => ts.isFunctionDeclaration(node) && ['getResultTabSessionKey', 'getLaunchedResultTabId', 'deliverBackgroundResult', 'checkBackgroundResult'].includes(node.name?.text)).map(node => node.getText(file)).join('\n'), { target: ts.ScriptTarget.ES2022 })}
+      ${ts.transpile(file.statements.filter(node => ts.isFunctionDeclaration(node) && ['pendingSave', 'saveKey', 'getResultTabSessionKey', 'getLaunchedResultTabId', 'deliverBackgroundResult', 'checkBackgroundResult'].includes(node.name?.text)).map(node => node.getText(file)).join('\n'), { target: ts.ScriptTarget.ES2022 })}
       ${ts.transpile(file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'finishResultDelivery').getText(file), { target: ts.ScriptTarget.ES2022 })}
       ${ts.transpile(openSource.getText(file), { target: ts.ScriptTarget.ES2022 })}
       return openCompletedRecordingResult;
@@ -94,22 +95,23 @@ for (const [autoFocusResult, enableAutoSplitRecording] of [[true, true], [true, 
       offscreen: { createDocument: async options => offscreen.push(options), Reason: { BLOBS: 'BLOBS', WORKERS: 'WORKERS' } },
       storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} }, session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
       tabs: { create: async options => { created.push(options); if (created.length === 1) throw new Error("retry"); return { id: 9 }; } },
-    }, async () => ({ recordingState: state, settings: { autoFocusResult, enableAutoDownloadRecording, enableAutoSplitRecording } }), async () => state, async value => { state = value; });
+    }, async () => ({ recordingState: state, settings: { autoFocusResult, enableAutoDownloadRecording, enableAutoSplitRecording, ...split } }), async () => state, async value => { state = value; });
     assert.equal(await open(), true);
+    const params = new URL((offscreen[0] ?? created[1]).url, "https://example.test/").searchParams;
+    for (const [key, value] of Object.entries(split)) {
+      assert.equal(params.get(key), enableAutoSplitRecording ? String(value === false ? 0 : value) : null);
+    }
+    assert.equal(params.has("autoSplit"), enableAutoSplitRecording);
     if (enableAutoDownloadRecording && !autoFocusResult) {
       assert.equal(created.length, 0);
       assert.equal(offscreen.length, 1);
-      const params = new URL(offscreen[0].url, "https://example.test/").searchParams;
       assert.equal(params.get("background"), "1");
-      assert.equal(params.has("autoSplit"), enableAutoSplitRecording);
       continue;
     }
     assert.equal(created.length, 2);
     assert.ok(created.every(tab => tab.active === autoFocusResult), "focus preference and automatic download must also apply to retries");
-    const params = new URLSearchParams(created[1].url.split("?")[1]);
     assert.equal(params.has("autoDownload"), enableAutoDownloadRecording);
     assert.equal(params.has("keepOpen"), enableAutoDownloadRecording && autoFocusResult);
-    assert.equal(params.has("autoSplit"), enableAutoSplitRecording);
     assert.equal(state.status, enableAutoDownloadRecording ? "completed" : "idle", "background results must not block the next recording");
   }
 }

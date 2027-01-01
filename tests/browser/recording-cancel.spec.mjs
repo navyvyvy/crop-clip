@@ -85,6 +85,23 @@ test('high bitrate recording releases its worker after preparation cancellation,
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
       const BrowserWorker = Worker;
       const live = new Set();
+      const clocks = new Set();
+      const reportClocks = () => {
+        document.documentElement.dataset.playbackClocks = String(clocks.size);
+      };
+      reportClocks();
+      window.AudioContext = class extends AudioContext {
+        constructor(...args) {
+          super(...args);
+          clocks.add(this);
+          reportClocks();
+        }
+        async close() {
+          await super.close();
+          clocks.delete(this);
+          reportClocks();
+        }
+      };
       let created = 0;
       let chunks = 0;
       const report = () => {
@@ -116,6 +133,7 @@ test('high bitrate recording releases its worker after preparation cancellation,
   await expect(html).toHaveAttribute('data-encoder-workers', '1/1/0');
   await page.keyboard.press('c');
   await expect(html).toHaveAttribute('data-encoder-workers', '1/0/0');
+  await expect(html).toHaveAttribute('data-playback-clocks', '0');
   await expect(button).toHaveAttribute('aria-busy', 'false');
   for (let cycle = 2; cycle <= 5; cycle++) {
     await page.keyboard.press('e');
@@ -124,6 +142,7 @@ test('high bitrate recording releases its worker after preparation cancellation,
     const chunkCount = async () => Number((await html.getAttribute('data-encoder-workers'))?.split('/')[2]);
     const before = await chunkCount();
     await expect.poll(chunkCount).toBeGreaterThan(before);
+    await expect(html).toHaveAttribute('data-playback-clocks', '0');
     await page.keyboard.press('c');
     await expect(html).toHaveAttribute('data-encoder-workers', new RegExp(`^${cycle}/0/`));
     await expect(button).toHaveAttribute('aria-busy', 'false');
@@ -137,6 +156,7 @@ test('high bitrate recording releases its worker after preparation cancellation,
   await page.keyboard.press('e');
   const result = await opened;
   await expect(html).toHaveAttribute('data-encoder-workers', /^6\/0\//);
+  await expect(html).toHaveAttribute('data-playback-clocks', '0');
   await expect(result.locator('#result-loading')).toBeHidden();
   await expect.poll(() => result.locator('#preview-video').evaluate(video => video.videoWidth)).toBe(1920);
 });

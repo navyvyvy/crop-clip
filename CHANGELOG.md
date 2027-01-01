@@ -1,6 +1,16 @@
 # 이전 변경 내역
 
 <details>
+<summary><strong>v0.4.6</strong></summary>
+
+- 재생 화질보다 낮은 방송 원본이 선택되는 문제 수정
+- 1080p 30fps 고비트레이트 화면 녹화의 인코딩 개선
+- 결과창 끄기 설정에서 새 탭 없이 자동 다운로드 및 분할
+- WebM 다운로드 시 설정한 파일 확장자 유지
+
+</details>
+
+<details>
 <summary><strong>v0.4.5</strong></summary>
 
 - 자동 다운로드 대기창을 닫으면 다시 열리지 않도록 수정

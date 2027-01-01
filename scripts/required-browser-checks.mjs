@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 const testDirectory = fileURLToPath(new URL("../tests/browser/", import.meta.url));
 const requiredChecks = {
   "extension.spec.mjs": [
+    "a failed background save keeps its clip while the next capture continues",
+    "successive captures keep their own checkpoints and download in order",
     "webm stop releases capture immediately while messages and storage are delayed",
     "mp4 stop releases capture immediately while messages and storage are delayed",
     "screen recording is recovered if a stored checkpoint reply is lost",
@@ -49,15 +51,24 @@ const requiredChecks = {
     "33-second recording data expires after result close and retries failed deletion",
     "lost deletion alarms are restored across a real browser restart",
   ],
+  "recording-lifecycle.spec.mjs": [
+    "popup stop during encoder preparation clears the pending start",
+    "automatic end releases capture before the previous file finishes saving",
+    "failed result tab download neither steals focus nor retries on reload",
+    "an earlier pending final write keeps downloads in capture order",
+  ],
   "recording-startup.spec.mjs": [
+    "WebM fallback pauses both tracks and both timers until playback resumes",
     "ready broadcast originals record without starting the screen encoder",
     "original recording uses the rewound fragment and returns to live after cancellation",
     "a recording with audio before its first video frame opens on video",
     "recording keeps the opening frames when the display clock is rounded",
     "WebM download preserves the source playback colors",
+    "WebM original fallback download preserves the source playback colors",
     "MP4 download preserves the source playback colors",
     "WebM recording keeps middle frames when timer sampling is delayed",
     "WebM keeps recording when foreground frame callbacks are delayed",
+    "MP4 download repairs a dropped interval and preserves the recorded file",
     "WebM download repairs a dropped interval and preserves the recorded file",
     "MP4 recording keeps middle frames when timer sampling is delayed",
     "MP4 recording uses H.265 only for a confirmed H.265 source",
@@ -65,9 +76,9 @@ const requiredChecks = {
     "WebM repairs a gap after half a second without changing its start time",
     "WebM download preserves a continuous opening despite a capture stall marker",
     "WebM startup trim preserves the source when only the audio has enough duration",
-    "mp4 download inspects opening timestamps even without a capture stall marker",
-    "full H.264 WebM recordings preserve their start after an opening stall",
-    "full H.264 mp4 recordings exclude a stalled opening and keep short originals",
+    "MP4 repairs opening gaps without cutting its first frame",
+    "full H.264 webm recordings preserve their start after an opening stall",
+    "full H.264 mp4 recordings preserve their start after an opening stall",
   ],
   "recording-tabs.spec.mjs": [
     "other tabs lock all recording controls and unlock after the owner stops",

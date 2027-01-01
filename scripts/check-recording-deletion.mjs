@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import ts from 'typescript';
 
 const source = ts.createSourceFile('service_worker.ts', fs.readFileSync(new URL('../src/background/service_worker.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-const names = ['getDeleteAlarmName', 'scheduleRecordingDeletion', 'deleteRecordingNow', 'deleteRecordingEventually', 'findRecordingResultTab', 'restoreScheduledRecordingDeletions', 'handleRecordingDeletion'];
+const names = ['pendingSave', 'saveKey', 'getDeleteAlarmName', 'scheduleRecordingDeletion', 'deleteRecordingNow', 'deleteRecordingEventually', 'findRecordingResultTab', 'restoreScheduledRecordingDeletions', 'handleRecordingDeletion'];
 const code = ts.transpile(source.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text)).map(node => node.getText(source)).join('\n'), { target: ts.ScriptTarget.ES2022 });
 function fixture() {
   const env = { now: 2000000, stored: {}, alarms: new Map(), recordings: [], tabs: [], deleted: [], state: { status: 'idle' }, failDelete: false };
@@ -97,6 +97,23 @@ const key = 'delete-recording:clip';
   env.state = { status: 'error', recordingId: 'legacy' };
   await api.restore();
   assert.deepEqual(env.deleted, [], 'recovery data for the current recording must remain protected');
+}
+{
+  const { env, api } = fixture();
+  env.state = { status: 'recording', recordingId: 'next' };
+  env.stored['saving-recording:clip'] = { state: { recordingId: 'clip', status: 'recording' }, recoveryFailed: true };
+  env.recordings = [{ id: 'clip', endedAt: env.now - 700000 }];
+  await api.restore();
+  assert.deepEqual(env.deleted, [], 'a detached failed save must remain eligible for recovery');
+  env.stored['saving-recording:clip'].state.status = 'completed';
+  env.now = env.stored[key] + 1;
+  await api.expire('clip');
+  assert.deepEqual(env.deleted, [], 'a queued download must keep its bytes');
+  delete env.stored['saving-recording:clip'];
+  env.now = env.stored[key] + 1;
+  await api.expire('clip');
+  assert.deepEqual(env.deleted, ['clip']);
+  assert.equal(env.state.recordingId, 'next');
 }
 {
   const { env, api } = fixture();

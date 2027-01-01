@@ -2,6 +2,8 @@ import type { RegionSelection, Settings, ShortcutKeys } from "./types.js";
 
 export interface PlaybackSource {
   src: string;
+  position?: number;
+  requestedAt?: number;
 }
 
 export type RecordingControlMessage =
@@ -18,6 +20,8 @@ export type PopupCommand =
   | { type: "CAPTURE_FULL_SCREENSHOT" };
 
 export type SettingsPatch = Partial<Omit<Settings, "shortcutKeys">> & { shortcutKeys?: Partial<ShortcutKeys> };
+
+export type RecordingProgress = { elapsedMs: number; bytes: number };
 
 export type ContentCommand =
   | { type: "PREPARE_DIRECT_RECORDING"; recordingId: string; settings: Settings; fullPlayer?: boolean }
@@ -37,7 +41,7 @@ export type ContentCommand =
     }
   | { type: "STOP_DIRECT_RECORDING"; recordingId?: string }
   | { type: "HAS_DIRECT_RECORDING"; recordingId: string }
-  | { type: "GET_RECORDING_SIZE"; recordingId: string }
+  | { type: "GET_RECORDING_PROGRESS"; recordingId: string }
   | { type: "CANCEL_DIRECT_RECORDING"; recordingId?: string };
 export type DeletionScheduleRequest = { type: "SCHEDULE_RECORDING_DELETION"; recordingId: string };
 export type AutoDownloadHandledMessage = { type: "AUTO_DOWNLOAD_HANDLED"; recordingId: string };
@@ -65,6 +69,7 @@ export type FinalizeRecordingMessage = {
   type: "FINALIZE_RECORDING";
   recordingId: string;
   endedAt: number;
+  pausedMs?: number;
   startupTrimSeconds?: number;
   inspectStartup?: true;
   repairVideoGaps?: true;
@@ -75,6 +80,8 @@ export type RuntimeMessage =
   | PopupCommand
   | { type: "UPDATE_SETTINGS"; patch: SettingsPatch }
   | RecordingStartedMessage
+  | { type: "RECORDING_STOPPING"; recordingId: string; endedAt: number;
+      metadata?: Omit<FinalizeRecordingMessage, "type" | "recordingId" | "endedAt"> }
   | RecordingErrorMessage
   | StoreRecordingChunkMessage
   | FinalizeRecordingMessage

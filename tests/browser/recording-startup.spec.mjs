@@ -120,6 +120,17 @@ for (const rewind of [false, true]) test(rewind
   const originalStart = await readFirstChunk(recordingId);
   await generator.close();
   await expect.poll(() => video.evaluate(video => video.currentTime)).toBeGreaterThan(originalStart + 1.1);
+  if (!rewind) {
+    await video.evaluate(v => v.pause());
+    const timer = page.locator('#crop-clip-chzzk-record-time');
+    const paused = await video.evaluate(v => v.currentTime) - originalStart;
+    const expected = '00:' + String(Math.floor(paused)).padStart(2, '0');
+    await expect(timer).toHaveText(expected);
+    await page.waitForTimeout(1600);
+    await expect(timer).toHaveText(expected);
+    await video.evaluate(v => v.play());
+    await page.waitForTimeout(450);
+  }
   const opened = context.waitForEvent('page');
   await page.keyboard.press('e');
   const result = await opened;
@@ -400,12 +411,12 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   const audioSeconds = audio.at(-1).end - audio[0].start;
   const trackEnds = { video: video.at(-1), audio: audio.at(-1).end };
   const recordingSeconds = (savedTiming.endedAt - startedAt) / 1000;
-  if (format === 'webm') expect(savedTiming.createdAt).toBe(startedAt);
+  expect(savedTiming.createdAt).toBe(startedAt);
   const videoGaps = video.slice(1).map((time, index) => ({ at: video[index] - video[0], gap: time - video[index] }));
   const worstVideoGap = videoGaps.reduce((worst, frame) => frame.gap > worst.gap ? frame : worst, { at: 0, gap: 0 });
   const videoMaxGap = worstVideoGap.gap;
   // Source timestamps mark the end of a gap, download timestamps its beginning.
-  // This is a wall-clock estimate, not a pass condition (the opening may be trimmed).
+  // Removing frozen intervals can shift the download timeline relative to the wall clock.
   const overlappingSourceGaps = sourceGaps.filter(({ recordingAt, gap }) =>
     recordingAt > worstVideoGap.at && recordingAt - gap / 1000 < worstVideoGap.at + videoMaxGap);
   const audioMaxGap = Math.max(0, ...audio.slice(1).map((frame, index) => frame.start - audio[index].end));
@@ -435,23 +446,24 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   expect(audioMaxGap, 'the downloaded sound must stay continuous from start to end').toBeLessThan(0.08);
 });
 
-async function makeContinuitySource(context, worker, duration = 45, videoFilter = 'testsrc2=size=320x180:rate=30') {
+async function makeContinuitySource(context, worker, duration = 45, videoFilter = 'testsrc2=size=320x180:rate=30', bt709 = false) {
   const generator = await context.newPage();
   await generator.goto(`chrome-extension://${new URL(worker.url()).host}/result/result.html`);
-  try { return await generator.evaluate(async ({ duration, videoFilter }) => {
+  try { return await generator.evaluate(async ({ duration, videoFilter, bt709 }) => {
     const { loadFfmpeg, releaseFfmpeg } = await import('/result/ffmpeg.js');
     const ffmpeg = await loadFfmpeg(() => {});
     try {
       const code = await ffmpeg.exec(['-f', 'lavfi', '-i', videoFilter,
         '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', String(duration),
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-movflags', '+faststart', 'source.mp4']);
+        '-c:v', 'libx264', '-preset', 'ultrafast', ...(bt709 ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
+        '-c:a', 'aac', '-movflags', '+faststart', 'source.mp4']);
       if (code !== 0) throw new Error('Continuity fixture encoding failed');
       const bytes = await ffmpeg.readFile('source.mp4');
       let binary = '';
       for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
       return btoa(binary);
     } finally { await releaseFfmpeg(); }
-  }, { duration, videoFilter }); } finally { await generator.close(); }
+  }, { duration, videoFilter, bt709 }); } finally { await generator.close(); }
 }
 
 function sampleColorBars(video) {
@@ -480,13 +492,17 @@ function sampleColorBars(video) {
   return samples;
 }
 
-for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label} download preserves the source playback colors`, async ({ extension }, testInfo) => {
+for (const [format, label, fallback = false] of [['webm', 'WebM'], ['mp4', 'MP4'], ['webm', 'WebM original fallback', true]]) test(`${label} download preserves the source playback colors`, async ({ extension }, testInfo) => {
   const { context, page, worker } = extension;
-  const source = await makeContinuitySource(context, worker, 4, 'smptehdbars=size=1920x1080:rate=30');
-  await worker.evaluate(async outputFormat => {
+  const source = await makeContinuitySource(context, worker, 4, 'smptehdbars=size=1920x1080:rate=30', fallback);
+  if (fallback) {
+    await observeRecordingStartup(worker);
+    await page.evaluate(() => history.pushState({}, '', '/live/hd-fallback'));
+  }
+  await worker.evaluate(async ({ outputFormat, fallback }) => {
     const { settings } = await chrome.storage.local.get('settings');
-    await chrome.storage.local.set({ settings: { ...settings, outputFormat, videoBitsPerSecond: 16_000_000, enableOriginalStreamRecording: false } });
-  }, format);
+    await chrome.storage.local.set({ settings: { ...settings, outputFormat, videoBitsPerSecond: fallback ? 8_000_000 : 16_000_000, enableOriginalStreamRecording: fallback } });
+  }, { outputFormat: format, fallback });
   await page.getByRole('button', { name: 'Native', exact: true }).click();
   const video = page.locator('video');
   await video.evaluate(async (element, encoded) => {
@@ -500,7 +516,11 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   const button = page.locator('#crop-clip-chzzk-record-button');
   await expect(button).toHaveAttribute('data-recording', '', { timeout: 20_000 });
   await expect(button).toHaveAttribute('aria-busy', 'false');
-  await page.waitForTimeout(2000);
+  if (fallback) {
+    expect((await readRecordingStartup(worker, page.url())).starts.map(item => item.engine)).toEqual(['software']);
+    // Cross both the missing playlist timeout and a reset of the playback clock.
+    await page.waitForTimeout(5200);
+  } else await page.waitForTimeout(2000);
   const opened = context.waitForEvent('page');
   await page.keyboard.press('e');
   const result = await opened;
@@ -510,6 +530,14 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   const download = await downloading;
   expect(download.suggestedFilename()).toMatch(new RegExp(`\\.${format}$`));
   const bytes = await fs.readFile(await download.path());
+  if (fallback) {
+    await expect(result.locator('#capture-fallback')).toBeVisible();
+    const { video: times, audio, decodeResult } = await inspectContinuityDownload(result, bytes, format);
+    expect(decodeResult).toBe(0);
+    expect(times.at(-1) - times[0]).toBeGreaterThan(4.5);
+    expect(Math.abs(times.at(-1) - audio.at(-1).end)).toBeLessThan(0.25);
+    expect(times.length / (times.at(-1) - times[0])).toBeGreaterThan(24);
+  }
   await result.evaluate(async ({ format, encoded }) => {
     const clip = document.createElement('video');
     clip.id = 'test-saved-clip';
@@ -528,6 +556,68 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
     await testInfo.attach(`downloaded.${format}`, { body: bytes, contentType: `video/${format}` });
   }
   expect(maxDifference, `downloaded color bars ${actual} should match ${expected}`).toBeLessThanOrEqual(8);
+});
+
+test('WebM fallback pauses both tracks and both timers until playback resumes', async ({ extension }) => {
+  test.setTimeout(90_000);
+  const { page, worker, context } = extension;
+  const source = await makeContinuitySource(context, worker, 6, 'smptehdbars=size=1920x1080:rate=30', true);
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${new URL(worker.url()).host}/popup/popup.html`);
+  await page.bringToFront();
+  await worker.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, outputFormat: 'webm',
+      enableOriginalStreamRecording: true, videoBitsPerSecond: 16_000_000 } });
+  });
+  await page.getByRole('button', { name: 'Native', exact: true }).click();
+  const player = page.locator('video');
+  await player.evaluate(async (v, base64) => {
+    history.pushState({}, '', '/live/paused-recording');
+    v.src = URL.createObjectURL(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], { type: 'video/mp4' }));
+    await v.play();
+    v.pause();
+  }, source);
+  const timers = [page.locator('#crop-clip-chzzk-record-time'), popup.locator('#recording-time')];
+  await page.keyboard.press('e');
+  for (const timer of timers) await expect(timer).toHaveText('시작 중');
+  await page.waitForTimeout(1200);
+  const readState = () => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState);
+  expect((await readState()).startedAt).toBeUndefined();
+  // The worker can acknowledge a buffered opening well after the first frame.
+  // Pause on the player's clock, independently of how long the status poll takes.
+  const interval = await player.evaluate(async v => {
+    const resume = Date.now();
+    await v.play();
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    v.pause();
+    return { resume, pause: Date.now(), position: v.currentTime };
+  });
+  await expect.poll(async () => (await readState()).startedAt ?? 0).toBeGreaterThan(0);
+  const { startedAt } = await readState();
+  expect(startedAt, JSON.stringify(interval)).toBeGreaterThanOrEqual(interval.resume);
+  expect(interval.pause - startedAt, JSON.stringify(interval)).toBeGreaterThanOrEqual(1000);
+  expect(interval.pause - startedAt, JSON.stringify(interval)).toBeLessThan(2000);
+  for (const timer of timers) await expect(timer).toHaveText('00:01');
+  // A long pause must be removed at capture, outside the gap repair limit.
+  await page.waitForTimeout(2400);
+  for (const timer of timers) await expect(timer).toHaveText('00:01');
+  await player.evaluate(v => v.play());
+  await page.waitForTimeout(1650);
+  const opened = context.waitForEvent('page');
+  await page.keyboard.press('e');
+  const result = await opened;
+  await expect(result.locator('#capture-fallback')).toBeVisible({ timeout: 30_000 });
+  await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30_000 });
+  const download = result.waitForEvent('download');
+  await result.locator('#download-current-button').click();
+  const bytes = await fs.readFile(await (await download).path());
+  const { video, audio, decodeResult } = await inspectContinuityDownload(result, bytes, 'webm');
+  expect(decodeResult).toBe(0);
+  expect(video.at(-1)).toBeGreaterThan(2.5);
+  expect(video.at(-1)).toBeLessThan(4.2);
+  expect(Math.max(...video.slice(1).map((t, i) => t - video[i]))).toBeLessThan(0.25);
+  expect(Math.abs(video.at(-1) - audio.at(-1).end)).toBeLessThan(0.15);
 });
 
 async function inspectContinuityDownload(result, bytes, format) {
@@ -559,15 +649,15 @@ async function inspectContinuityDownload(result, bytes, format) {
   }, { base64: bytes.toString('base64'), format });
 }
 
-for (const blockRenderer of [false, true]) test(blockRenderer
-  ? 'WebM download repairs a dropped interval and preserves the recorded file'
+for (const [format, blockRenderer] of [['webm', false], ['webm', true], ['mp4', true]]) test(blockRenderer
+  ? `${format === 'webm' ? 'WebM' : 'MP4'} download repairs a dropped interval and preserves the recorded file`
   : 'WebM keeps recording when foreground frame callbacks are delayed', async ({ extension }, testInfo) => {
   test.setTimeout(100_000);
   const { context, worker, page } = extension;
   const source = await makeContinuitySource(context, worker);
-  await worker.evaluate(async blockRenderer => {
+  await worker.evaluate(async ({ blockRenderer, format }) => {
     const { settings } = await chrome.storage.local.get('settings');
-    await chrome.storage.local.set({ settings: { ...settings, outputFormat: 'webm', enableOriginalStreamRecording: false } });
+    await chrome.storage.local.set({ settings: { ...settings, outputFormat: format, enableOriginalStreamRecording: false } });
     const [tab] = await chrome.tabs.query({ url: 'https://chzzk.naver.com/extension-test' });
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [blockRenderer], func: blockRenderer => {
       let startedAt = Infinity;
@@ -610,7 +700,7 @@ for (const blockRenderer of [false, true]) test(blockRenderer
         return request.call(this, deliver);
       };
     } });
-  }, blockRenderer);
+  }, { blockRenderer, format });
   await page.getByRole('button', { name: 'Native', exact: true }).click();
   await page.locator('video').evaluate(async (video, base64) => {
     const bytes = Uint8Array.from(atob(base64), byte => byte.charCodeAt(0));
@@ -632,8 +722,10 @@ for (const blockRenderer of [false, true]) test(blockRenderer
   await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30_000 });
   const downloaded = result.waitForEvent('download');
   await result.locator('#download-current-button').click();
-  const bytes = await fs.readFile(await (await downloaded).path());
-  const { video, audio, decodeResult, freezeReport } = await inspectContinuityDownload(result, bytes, 'webm');
+  const download = await downloaded;
+  expect(download.suggestedFilename().endsWith(`.${format}`)).toBe(true);
+  const bytes = await fs.readFile(await download.path());
+  const { video, audio, decodeResult, freezeReport } = await inspectContinuityDownload(result, bytes, format);
   let removedSeconds = 0;
   if (blockRenderer) {
     const saved = await result.evaluate(async () => {
@@ -655,15 +747,21 @@ for (const blockRenderer of [false, true]) test(blockRenderer
           const span = (Number(rows.at(-1)[2]) - Number(rows[0][2])) * Number(timeBaseNumerator) / Number(timeBaseDenominator);
           return { span, hashes: rows.map(row => row.at(-1).trim()) };
         };
-        const originalVideo = await inspectFrames(part.originalBlob, 'raw.webm');
-        const repairedVideo = await inspectFrames(part.blob, 'repaired.webm');
-        return { originalSize: part.originalBlob?.size, removed: part.removedVideoGapSeconds, size: part.blob.size,
+        const originalVideo = await inspectFrames(part.originalBlob, `raw.${part.extension}`);
+        const repairedVideo = await inspectFrames(part.blob, `repaired.${part.extension}`);
+        return { originalSize: part.originalBlob?.size,
+          originalHash: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await part.originalBlob.arrayBuffer()))),
+          removed: part.removedVideoGapSeconds, size: part.blob.size,
           frames: originalVideo.hashes.length, repairedFrames: repairedVideo.hashes.length, removedFromTimeline: originalVideo.span - repairedVideo.span,
           sameVideo: originalVideo.hashes.length === repairedVideo.hashes.length
             && originalVideo.hashes.every((hash, index) => hash === repairedVideo.hashes[index]) };
       } finally { await releaseFfmpeg(); }
     });
     expect(saved.originalSize).toBeGreaterThan(0);
+    const backup = result.waitForEvent('download');
+    await result.locator('#download-before-repair-button').click();
+    const raw = await fs.readFile(await (await backup).path());
+    expect(Array.from(createHash('sha256').update(raw).digest())).toEqual(saved.originalHash);
     expect(saved.removed).toBeGreaterThan(0.7);
     expect(Math.abs(saved.removed - saved.removedFromTimeline)).toBeLessThan(0.08);
     removedSeconds = saved.removed;
@@ -954,7 +1052,7 @@ test('a recording with audio before its first video frame opens on video', async
   });
   await result.goto(`${base}?id=${id}`);
   await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30000 });
-  await expect(result.locator('#split-status')).toHaveText('녹화 초반의 끊긴 구간을 제외했습니다.');
+  await expect(result.locator('#split-status')).toHaveText('녹화 파일의 끊긴 구간을 정리했습니다.');
   const download = result.waitForEvent('download');
   await result.locator('#download-current-button').click();
   const output = await fs.readFile(await (await download).path());
@@ -972,7 +1070,7 @@ test('a recording with audio before its first video frame opens on video', async
 });
 
 for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', 'early'], ['webm', 'continuous'], ['webm', 'short-video']]) test({
-  early: format === 'webm' ? 'WebM repairs opening gaps without cutting its first frame' : 'mp4 download inspects opening timestamps even without a capture stall marker',
+  early: `${format === 'webm' ? 'WebM' : 'MP4'} repairs opening gaps without cutting its first frame`,
   late: 'WebM repairs a gap after half a second without changing its start time',
   continuous: 'WebM download preserves a continuous opening despite a capture stall marker',
   'short-video': 'WebM startup trim preserves the source when only the audio has enough duration',
@@ -988,16 +1086,16 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
     const filename = `startup_20261126_123456.${format}`;
     const continuous = scenario === 'continuous';
     const shortVideo = scenario === 'short-video';
-    const openingDuration = continuous || shortVideo ? 1.4 : scenario === 'late' ? 0.7 : format === 'webm' ? 0.16 : 1;
+    const openingDuration = continuous || shortVideo ? 1.4 : scenario === 'late' ? 0.7 : 0.16;
     const keepFrames = continuous || shortVideo ? '1' : scenario === 'late' ? 'not(between(n,18,20))'
-      : format === 'webm' ? 'not(between(n,1,2)+eq(n,4))' : 'if(lt(t,1),not(mod(n,3)),1)';
+      : 'not(between(n,1,2)+eq(n,4))';
     let blob;
     try {
-      const withAudio = shortVideo || (format === 'webm' && !continuous);
+      const withAudio = !continuous;
       const code = await ffmpeg.exec([
         '-f', 'lavfi', '-i', `color=red:size=160x90:rate=30:duration=${openingDuration}`,
         '-f', 'lavfi', '-i', `testsrc2=size=160x90:rate=30:duration=${shortVideo ? 0.4 : 1.3}`,
-        ...(withAudio ? ['-f', 'lavfi', '-i', `sine=duration=${shortVideo ? 2.7 : openingDuration + 1.3}`, '-map', '2:a:0', '-c:a', 'libvorbis'] : []),
+        ...(withAudio ? ['-f', 'lavfi', '-i', `sine=duration=${shortVideo ? 2.7 : openingDuration + 1.3}`, '-map', '2:a:0', '-c:a', format === 'webm' ? 'libvorbis' : 'aac'] : []),
         '-filter_complex', `[0:v][1:v]concat=n=2:v=1:a=0[joined];[joined]select='${keepFrames}'[v]`, '-map', '[v]', '-fps_mode', 'vfr',
         '-c:v', 'libx264', '-preset', 'ultrafast', '-g', scenario === 'late' ? '30' : '240', '-sc_threshold', '0',
         '-f', format === 'webm' ? 'matroska' : 'mp4', filename,
@@ -1012,12 +1110,12 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
       startupTrimSeconds: continuous || shortVideo ? 1.4 : undefined, seekMetadataVersion: 1 });
     return id;
   }, { format, scenario });
-  if (format === 'webm' && scenario !== 'continuous') {
+  if (scenario !== 'continuous') {
     await context.addInitScript(() => {
       const post = Worker.prototype.postMessage;
       Worker.prototype.postMessage = function (message, ...args) {
         const ffmpegArgs = message?.data?.args;
-        if (message?.type === 'EXEC' && ffmpegArgs?.at(-1) === 'output-gap-repaired.webm') {
+        if (message?.type === 'EXEC' && ffmpegArgs?.at(-1).startsWith?.('output-gap-repaired.')) {
           window.testStartupVideoCodec = ffmpegArgs[ffmpegArgs.indexOf('-c:v') + 1];
         }
         return post.call(this, message, ...args);
@@ -1041,7 +1139,7 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
     expect((await download).suggestedFilename()).toMatch(/_3s\.webm$/);
     return;
   }
-  if (format === 'webm') {
+  {
     expect(await result.evaluate(() => window.testStartupVideoCodec)).toBe('copy');
     const { unchangedStart, removedGapSeconds } = await result.evaluate(async id => {
       const { getPartsByRecordingId, getRecording } = await import('/shared/idb.js');
@@ -1071,14 +1169,14 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
       const loaded = new Promise((resolve, reject) => { video.onloadeddata = resolve; video.onerror = reject; });
       video.src = url;
       await loaded;
-      if (format === 'webm') {
+      {
         const openingFrame = new Promise(resolve => { video.onseeked = resolve; });
         video.currentTime = 0.045;
         await openingFrame;
       }
       const first = frame();
       const seeked = new Promise(resolve => { video.onseeked = resolve; });
-      video.currentTime = format === 'webm' ? 0.95 : 0.35;
+      video.currentTime = 0.95;
       await seeked;
       const next = frame();
       let redPixels = 0, changedPixels = 0;
@@ -1097,34 +1195,13 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
   }, { data: bytes.toString('base64'), format });
   expect(frames.changedShare).toBeGreaterThan(0.025);
   expect(frames.duration).toBeGreaterThan(0.9);
-  if (format === 'webm') {
-    expect(frames.openingRedShare, 'retain the original first frame').toBeGreaterThan(0.9);
-    expect(frames.duration).toBeCloseTo(scenario === 'late' ? 1.9 : 1.393, 1);
-    const { video, audio, decodeResult } = await inspectContinuityDownload(result, bytes, format);
-    expect(decodeResult).toBe(0);
-    expect(Math.max(...video.slice(1).map((time, index) => time - video[index]))).toBeLessThan(0.09);
-    expect(Math.abs(video[0] - audio[0].start)).toBeLessThan(0.08);
-    expect(Math.abs(video.at(-1) - audio.at(-1).end)).toBeLessThan(0.1);
-  } else {
-    expect(frames.openingRedShare).toBeLessThan(0.9);
-    expect(frames.duration).toBeLessThan(1.5);
-  }
-  if (format === 'mp4') {
-    await result.evaluate(async id => {
-      const { getPartsByRecordingId, putPart } = await import('/shared/idb.js');
-      const [part] = await getPartsByRecordingId(id);
-      await putPart({ ...part, startupTrimSeconds: 1.1 });
-    }, id);
-    const previous = await worker.evaluate(async id => {
-      await chrome.storage.local.set({ recordingState: { status: 'completed', recordingId: id } });
-      return (await chrome.downloads.search({})).length;
-    }, id);
-    await result.goto(`${base}?id=${id}&autoDownload=1`);
-    await expect(result.locator('#split-status')).toHaveText(/초반 끊김을 정리하지 못했습니다/);
-    await expect(result.locator('#download-current-button')).toBeEnabled();
-    await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.status)).toBe('idle');
-    expect(await worker.evaluate(async () => (await chrome.downloads.search({})).length)).toBe(previous);
-  }
+  expect(frames.openingRedShare, 'retain the original first frame').toBeGreaterThan(0.9);
+  expect(frames.duration).toBeCloseTo(scenario === 'late' ? 1.9 : 1.393, 1);
+  const { video, audio, decodeResult } = await inspectContinuityDownload(result, bytes, format);
+  expect(decodeResult).toBe(0);
+  expect(Math.max(...video.slice(1).map((time, index) => time - video[index]))).toBeLessThan(0.09);
+  expect(Math.abs(video[0] - audio[0].start)).toBeLessThan(0.08);
+  expect(Math.abs(video.at(-1) - audio.at(-1).end)).toBeLessThan(0.1);
 });
 
 async function verifyStartupDownload(page, bytes, format, capture) {
@@ -1134,12 +1211,8 @@ async function verifyStartupDownload(page, bytes, format, capture) {
     const hash = await crypto.subtle.digest('SHA-256', await part.blob.arrayBuffer());
     return { startedAt: recording.createdAt, removedGapSeconds: part.removedVideoGapSeconds, hash: Array.from(new Uint8Array(hash)) };
   }, capture.recordingId);
-  if (format === 'webm') {
-    expect(saved.startedAt).toBe(capture.startedAt);
-    expect(saved.removedGapSeconds).toBeGreaterThan(0.15);
-  } else {
-    expect(saved.startedAt - capture.startedAt, 'the download must trim the injected opening stall').toBeGreaterThan(150);
-  }
+  expect(saved.startedAt, 'the download must keep the start of the recording').toBe(capture.startedAt);
+  expect(saved.removedGapSeconds).toBeGreaterThan(0.15);
   expect(createHash('sha256').update(bytes).digest()).toEqual(Buffer.from(saved.hash));
   const { video, decodeResult } = await inspectContinuityDownload(page, bytes, format);
   expect(decodeResult, 'the download must decode through the end').toBe(0);
@@ -1149,9 +1222,7 @@ async function verifyStartupDownload(page, bytes, format, capture) {
   expect(Math.max(...opening.slice(1).map((time, index) => time - opening[index]))).toBeLessThan(0.18);
 }
 
-for (const format of ['webm', 'mp4']) test(format === 'webm'
-  ? 'full H.264 WebM recordings preserve their start after an opening stall'
-  : 'full H.264 mp4 recordings exclude a stalled opening and keep short originals', async ({ extension }, testInfo) => {
+for (const format of ['webm', 'mp4']) test(`full H.264 ${format} recordings preserve their start after an opening stall`, async ({ extension }, testInfo) => {
   test.setTimeout(120_000);
   const { worker, page, context } = extension;
   await prepareVideo(page);
@@ -1190,12 +1261,12 @@ for (const format of ['webm', 'mp4']) test(format === 'webm'
     const post = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (message, ...args) {
       if (message.type === 'FFPROBE' && message.data?.args?.some(arg =>
-        arg === 'output-startup-probe.json' || arg === 'output-gap-probe.json')) window.startupInspections++;
+        arg === 'output-gap-probe.csv')) window.startupInspections++;
       return post.call(this, message, ...args);
     };
   });
   const cases = [
-    { duration: 5000, status: format === 'webm' ? /끊긴 구간을 정리/ : /끊긴 구간을 제외/ },
+    { duration: 5000, status: /끊긴 구간을 정리/ },
     { duration: 450, original: true },
   ];
   cases.push({ duration: 5000, automatic: true, original: true });
@@ -1238,7 +1309,7 @@ for (const format of ['webm', 'mp4']) test(format === 'webm'
     await expect(button).toHaveAttribute('aria-busy', 'false');
     if (original) {
       await expect(page.locator('#crop-clip-seek-feedback')).toHaveText(
-        `원본을 찾지 못해 화면 녹화 중입니다 · ${format === 'webm' ? 'WebM' : 'MP4'}`,
+        `원본을 찾지 못해 화면으로 저장합니다 · ${format === 'webm' ? 'WebM' : 'MP4'}`,
       );
     }
     await page.waitForTimeout(duration);
@@ -1270,7 +1341,7 @@ for (const format of ['webm', 'mp4']) test(format === 'webm'
     else await expect(result.locator('#format-chip')).toContainText(format.toUpperCase());
     const video = result.locator('#preview-video');
     await expect.poll(() => video.evaluate(element => element.videoWidth)).toBeGreaterThan(0);
-    if (status || format === 'mp4') expect(await result.evaluate(() => window.startupInspections)).toBe(status ? 1 : 0);
+    if (status) expect(await result.evaluate(() => window.startupInspections)).toBe(1);
     const saved = await video.evaluate(element => element.duration);
     if (!status) {
       expect(saved).toBeGreaterThan(0.3);

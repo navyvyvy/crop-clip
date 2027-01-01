@@ -3,7 +3,7 @@ import { canUseSoftwareRecording, softwareRecordingEnabled } from "./software_re
 import type { DirectCrop } from "./crop_layout.js";
 import { getPlayerRecordingState, type PlayerRecordingState } from "./player_state.js";
 import { canvasToBlob } from "../shared/canvas.js";
-import type { ContentCommand, MessageResponse, RecordingControlMessage, RuntimeMessage } from "../shared/messages.js";
+import type { ContentCommand, MessageResponse, PlaybackSource, RecordingControlMessage, RecordingProgress, RuntimeMessage } from "../shared/messages.js";
 import { getRegionLimit, normalizeRecordingState, normalizeRegion, normalizeRegions, normalizeSettings } from "../shared/normalize.js";
 import { getShortcutKey, isEditableShortcutTarget } from "../shared/shortcuts.js";
 import { loadAppState } from "../shared/storage.js";
@@ -99,6 +99,7 @@ let currentRecordingState: PlayerRecordingState = { status: RECORDING_STATUS.idl
 let preparedRecordingId: string | undefined;
 type RecordingControlCommand = RecordingControlMessage["type"];
 let recordingCommandInFlight: RecordingControlCommand | null = null;
+let restartAfterStop: { full: boolean; playback?: PlaybackSource } | undefined;
 let pendingRecordingTerminalCommand: "STOP_RECORDING" | "CANCEL_RECORDING" | null = null;
 let storedStateRevision = 0;
 let chzzkToolObserver: MutationObserver | null = null;
@@ -113,7 +114,7 @@ let regionLayoutVideo: HTMLVideoElement | null = null;
 let regionLayoutSyncFrame: number | null = null;
 
 const {
-  getDirectRecording, checkDirectRecordingEncoder, prepareDirectRecordingEncoder, playbackUsesHevc,
+  getDirectRecording, getRecordingElapsedMs, hasRecording, isSaving, checkDirectRecordingEncoder, prepareDirectRecordingEncoder, playbackUsesHevc,
   startDirectRecording, stopDirectRecording, cancelDirectRecording, stopDirectRecordingForUnload,
 } = createRecordingController({
   findPrimaryVideoElement, waitForCurrentVideoFrame, computeDirectCropFromSelection, buildBaseName,
@@ -724,7 +725,12 @@ function prepareEncoderDuringPlayback(event?: Event): void {
   void checkDirectRecordingEncoder().catch(() => {});
 }
 
-async function runRecordingCommand(type: RecordingControlCommand, recordingId?: string): Promise<void> {
+function currentPlayback(): PlaybackSource | undefined {
+  const video = findPrimaryVideoElement();
+  return video ? { src: video.currentSrc, position: video.currentTime, requestedAt: Date.now() } : undefined;
+}
+
+async function runRecordingCommand(type: RecordingControlCommand, recordingId?: string, playback?: PlaybackSource): Promise<void> {
   if (recordingCommandInFlight) {
     const starting = recordingCommandInFlight === "START_RECORDING" || recordingCommandInFlight === "START_FULL_RECORDING";
     if (starting && (type === recordingCommandInFlight || type === "STOP_RECORDING" || type === "CANCEL_RECORDING")) {
@@ -751,9 +757,8 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
     syncRecordingCommandButtons();
     showPlayerFeedback(type === "STOP_RECORDING" ? "녹화를 종료하고 저장 중입니다."
       : type === "CANCEL_RECORDING" ? "녹화를 취소 중입니다." : "녹화를 시작 중입니다.");
-    const video = type === "START_FULL_RECORDING" ? findPrimaryVideoElement() : null;
-    const message: RecordingControlMessage = type === "START_FULL_RECORDING" && video
-      ? { type, playback: { src: video.currentSrc } }
+    const message: RecordingControlMessage = type === "START_FULL_RECORDING"
+      ? { type, playback }
       : type === "CANCEL_RECORDING" || type === "STOP_RECORDING" ? { type, recordingId } : { type };
     const response = type === "STOP_RECORDING" && getDirectRecording()
       ? await stopDirectRecording(recordingId)
@@ -767,7 +772,11 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
     const pending = pendingRecordingTerminalCommand;
     pendingRecordingTerminalCommand = null;
     recordingCommandInFlight = null;
-    if (succeeded && pending && (pending !== "CANCEL_RECORDING" || startedRecordingId)) {
+    if (type === "STOP_RECORDING" && restartAfterStop !== undefined) {
+      const next = restartAfterStop;
+      restartAfterStop = undefined;
+      if (succeeded) await runRecordingCommand(next.full ? "START_FULL_RECORDING" : "START_RECORDING", undefined, next.playback);
+    } else if (succeeded && pending && (pending !== "CANCEL_RECORDING" || startedRecordingId)) {
       await runRecordingCommand(pending, startedRecordingId);
     }
     else syncRecordingCommandButtons();
@@ -775,14 +784,20 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
 }
 
 async function toggleRecording(full = false): Promise<void> {
-  const recording = currentRecordingState.status === RECORDING_STATUS.recording;
+  if (recordingCommandInFlight === "STOP_RECORDING" && getDirectRecording()?.stopRequested) {
+    // Retain the user's first click, including its position in the buffered broadcast.
+    restartAfterStop ??= { full, playback: full ? currentPlayback() : undefined };
+    return;
+  }
+  const recording = currentRecordingState.status === RECORDING_STATUS.recording && !isSaving(currentRecordingState.mode === RECORDING_MODE.full);
   if (recording && (currentRecordingState.mode === RECORDING_MODE.full) !== full) {
     window.alert(full ? "영역 녹화 중에는 전체 녹화를 시작할 수 없습니다." : "전체 녹화 중에는 영역 녹화를 시작할 수 없습니다.");
     return;
   }
 
   const type = recording ? "STOP_RECORDING" : full ? "START_FULL_RECORDING" : "START_RECORDING";
-  await runRecordingCommand(type, recording ? currentRecordingState.recordingId : undefined);
+  await runRecordingCommand(type, recording ? currentRecordingState.recordingId : undefined,
+    type === "START_FULL_RECORDING" ? currentPlayback() : undefined);
 }
 
 async function cancelRecording(event?: KeyboardEvent): Promise<void> {
@@ -1194,16 +1209,17 @@ function attachBorderControls(border: HTMLDivElement, index: number): () => void
       addButton.disabled = editingLocked;
     }
     if (recordTime) {
-      recordTime.hidden = !isRegionRecording || index !== activeRegionIndex;
-      recordTime.textContent = isRegionRecording ? getRecordingTimeText() : "00:00";
+      recordTime.hidden = !(isRegionRecording || isSaving(false)) || index !== activeRegionIndex;
+      recordTime.textContent = isRegionRecording ? getRecordingTimeText() : isSaving(false) ? "저장 중" : "00:00";
     }
     const needsTimer = isRegionRecording && index === activeRegionIndex;
     if (needsTimer && recordTimerId === null) {
       recordTimerId = window.setInterval(() => {
         if (recordTime) {
-          recordTime.textContent = getRecordingTimeText();
+          const text = getRecordingTimeText();
+          if (recordTime.textContent !== text) recordTime.textContent = text;
         }
-      }, MILLISECONDS_PER_SECOND);
+      }, MILLISECONDS_PER_SECOND / 10);
     } else if (!needsTimer && recordTimerId !== null) {
       window.clearInterval(recordTimerId);
       recordTimerId = null;
@@ -1899,7 +1915,8 @@ function setRecordButtonContent(button: HTMLElement, full = false): void {
   const recording = currentRecordingState.status === RECORDING_STATUS.recording;
   const ownRecording = recording && (currentRecordingState.mode === RECORDING_MODE.full) === full;
   const command = recordingCommandInFlight;
-  const starting = command === (full ? "START_FULL_RECORDING" : "START_RECORDING");
+  const starting = command === (full ? "START_FULL_RECORDING" : "START_RECORDING")
+    || (ownRecording && !currentRecordingState.startedAt && !getDirectRecording()?.startedAt && !command);
   const blocked = currentRecordingState.recordingElsewhere === true && !starting;
   const otherMode = recording && !ownRecording;
   const pending = starting || command === "STOP_RECORDING" || command === "CANCEL_RECORDING";
@@ -1907,13 +1924,14 @@ function setRecordButtonContent(button: HTMLElement, full = false): void {
     ? pendingRecordingTerminalCommand === "CANCEL_RECORDING" ? "시작 후 취소 예정" : pendingRecordingTerminalCommand ? "시작 후 정지 예정" : "시작 중 · 다시 누르면 정지"
     : command === "CANCEL_RECORDING" ? "취소 중" : "저장 중";
   let label = withShortcut(`${full ? "전체 " : ""}녹화 ${pending ? pendingLabel : ownRecording ? "정지" : "시작"}`, full ? "fullRecord" : "regionRecord");
+  if (!recording && !pending && isSaving(full)) label += " · 이전 녹화 저장 중";
   if (blocked) label = "다른 탭에서 녹화 중";
   else if (otherMode) label = full ? "영역 녹화 중에는 전체 녹화를 시작할 수 없습니다" : "전체 녹화 중에는 영역 녹화를 시작할 수 없습니다";
-  button.toggleAttribute("data-recording", ownRecording);
+  button.toggleAttribute("data-recording", ownRecording && !starting);
   button.setAttribute("aria-busy", String(pending));
   if (blocked || otherMode) button.setAttribute("aria-disabled", "true");
   else button.removeAttribute("aria-disabled");
-  const icon = getRecordIconSvg(ownRecording, pending);
+  const icon = getRecordIconSvg(ownRecording && !starting, pending);
   if (full) {
     setChzzkButtonPresentation(button, `record:${label}:${ownRecording}`, label, icon);
   } else {
@@ -1931,9 +1949,9 @@ function getRecordingTimeText(): string {
   const recording = getDirectRecording();
   if (recordingCommandInFlight === "CANCEL_RECORDING") return "취소 중";
   if (recordingCommandInFlight === "STOP_RECORDING" || recording?.stopRequested) return "저장 중";
-  const startedAt = recording?.startedAt ?? currentRecordingState.startedAt;
-  if (!startedAt) return "시작 중";
-  return formatRecordingTimer(Date.now() - startedAt, showRecordingSize ? recording?.recordedBytes : undefined);
+  const elapsedMs = getRecordingElapsedMs();
+  if (elapsedMs === undefined) return "시작 중";
+  return formatRecordingTimer(elapsedMs, showRecordingSize ? recording?.recordedBytes : undefined);
 }
 
 function syncRecordingCommandButtons(): void {
@@ -1942,8 +1960,11 @@ function syncRecordingCommandButtons(): void {
   const fullButton = document.getElementById(CHZZK_RECORD_BUTTON_ID);
   if (fullButton) setRecordButtonContent(fullButton, true);
   document.querySelectorAll<HTMLElement>(`.crop-clip-border .record-time, #${CHZZK_RECORD_TIME_ID}`).forEach(badge => {
-    badge.textContent = getRecordingTimeText();
+    badge.textContent = isSaving(badge.id === CHZZK_RECORD_TIME_ID) ? "저장 중" : getRecordingTimeText();
+    if (!getDirectRecording() && !isSaving(false) && badge.classList.contains("record-time")
+      && currentRecordingState.status !== RECORDING_STATUS.recording) badge.hidden = true;
   });
+  requestChzzkToolSync();
 }
 
 function setChzzkCancelButtonContent(button: HTMLElement): void {
@@ -2173,14 +2194,14 @@ function playerButton(
 const playerControls = [
   {
     id: CHZZK_RECORD_TIME_ID,
-    isVisible: showFullRecordingControls,
+    isVisible: () => showFullRecordingControls() || isSaving(true),
     render(existing: HTMLElement | null): HTMLElement {
       const badge = existing ?? document.createElement("span");
       badge.id = CHZZK_RECORD_TIME_ID;
       badge.className = `${CHZZK_TOOL_BUTTON_CLASS} crop-clip-record-time`;
       badge.setAttribute("aria-hidden", "true");
       badge.hidden = false;
-      badge.textContent = getRecordingTimeText();
+      badge.textContent = isSaving(true) ? "저장 중" : getRecordingTimeText();
       return badge;
     },
   },
@@ -2249,9 +2270,10 @@ function syncChzzkRecordTimer(): void {
   chzzkRecordTimerId ??= window.setInterval(() => {
     const timeBadge = document.getElementById(CHZZK_RECORD_TIME_ID);
     if (timeBadge) {
-      timeBadge.textContent = getRecordingTimeText();
+      const text = getRecordingTimeText();
+      if (timeBadge.textContent !== text) timeBadge.textContent = text;
     }
-  }, MILLISECONDS_PER_SECOND);
+  }, MILLISECONDS_PER_SECOND / 10);
 }
 
 function stopChzzkToolDiscovery(): void {
@@ -2477,7 +2499,7 @@ function findPrimaryVideoElement(): HTMLVideoElement | null {
 }
 
 if (isExtensionContextAvailable()) {
-  chrome.runtime.onMessage.addListener((message: ContentCommand, _sender, sendResponse: (response: MessageResponse<boolean | number> | RegionGeometryResponse | RegionGeometriesResponse) => void) => {
+  chrome.runtime.onMessage.addListener((message: ContentCommand, _sender, sendResponse: (response: MessageResponse<boolean | RecordingProgress> | RegionGeometryResponse | RegionGeometriesResponse) => void) => {
     if (message.type === "PREPARE_DIRECT_RECORDING") {
       const video = (softwareRecordingEnabled && message.fullPlayer) || message.settings.recordingCodec === "hevc"
         ? findPrimaryVideoElement() : null;
@@ -2495,13 +2517,16 @@ if (isExtensionContextAvailable()) {
     }
 
     if (message.type === "HAS_DIRECT_RECORDING") {
-      sendResponse({ ok: true, data: getDirectRecording()?.recordingId === message.recordingId });
+      sendResponse({ ok: true, data: hasRecording(message.recordingId) });
       return false;
     }
 
-    if (message.type === "GET_RECORDING_SIZE") {
+    if (message.type === "GET_RECORDING_PROGRESS") {
       const recording = getDirectRecording();
-      sendResponse({ ok: true, data: recording?.recordingId === message.recordingId ? recording.recordedBytes : undefined });
+      const elapsedMs = getRecordingElapsedMs();
+      const data = recording?.recordingId === message.recordingId && elapsedMs !== undefined
+        ? { elapsedMs, bytes: recording.recordedBytes } : undefined;
+      sendResponse({ ok: true, data });
       return false;
     }
 

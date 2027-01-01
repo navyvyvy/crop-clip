@@ -1,3 +1,4 @@
+import * as recordingTime from "../dist/shared/recording_time.js";
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
@@ -19,8 +20,13 @@ function fixture(options = {}) {
     chrome: {
       storage: {
         local: {
-          get: async key => ({ [key]: local.get(key) }),
-          set: async values => { for (const [key, value] of Object.entries(values)) local.set(key, value); },
+          get: async key => structuredClone(key === null ? Object.fromEntries(local) : { [key]: local.get(key) }),
+          set: async values => {
+            for (const [key, value] of Object.entries(values)) {
+              if (key === 'recordingState') state = value;
+              else local.set(key, structuredClone(value));
+            }
+          },
           remove: async key => { local.delete(key); },
         },
         session: {
@@ -41,7 +47,9 @@ function fixture(options = {}) {
       },
     },
     loadRecordingState: async () => state,
-    loadAppState: async () => ({ recordingState: state, settings: { autoFocusResult: options.focus ?? true, enableAutoDownloadRecording: options.autoDownload === true } }),
+    loadAppState: async () => ({ recordingState: state, settings: {
+      autoFocusResult: options.focus ?? true, enableAutoDownloadRecording: options.autoDownload === true, ...options.settings,
+    } }),
     saveRecordingState: async next => {
       if (next.resultTabId !== undefined && options.failResultTabId) {
         options.failResultTabId = false;
@@ -61,12 +69,16 @@ function fixture(options = {}) {
     deleteRecordingChunks: async () => { chunks = []; },
     deleteRecording: async id => { deleted.push(id); chunks = []; parts.length = 0; recording = undefined; },
   };
-  const api = new Function('env', `
+  if (options.checkpoints) {
+    env.getChunksByRecordingId = async id => options.checkpoints.get(id) ?? [];
+    env.deleteRecordingChunks = async id => { options.checkpoints.delete(id); };
+  }
+  const api = new Function('recordingTime', 'env', `
     const { chrome, loadRecordingState, loadAppState, saveRecordingState, getChunksByRecordingId, putChunk, putPart, putRecording, getRecording, deleteRecordingChunks, deleteRecording } = env;
     const { RECORDING_MODE, STARTUP_TRIM_MIN_SECONDS, STARTUP_TRIM_MAX_SECONDS } = env;
     const RECORDING_STATUS = { idle: 'idle', recording: 'recording', completed: 'completed', error: 'error' };
     const checkpointStores = new Map(), recordingTerminalOperations = new Map();
-    let resultTabLaunchPromise = null;
+    let resultTabLaunchPromise = null, recordingStartInFlight = false;
     let launchedResultTab;
     const MILLISECONDS_PER_SECOND = 1000, SECONDS_PER_MINUTE = 60, SECONDS_PER_HOUR = 3600;
     const DELETE_AFTER_MINUTES = 10, DELETE_ALARM_PREFIX = 'delete:', RESULT_TAB_RETRY_ALARM = 'retry';
@@ -74,10 +86,49 @@ function fixture(options = {}) {
     const RECOVERY_FINALIZE_ATTEMPTS = 3, CHECKPOINT_FINALIZE_DELAY_MS = 0;
     const ok = data => ({ ok: true, data }), fail = error => ({ ok: false, error });
     ${code}
-    return { releaseIncompleteFirstBlob, storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult, finishResultAfterTabExit, restartResultWorker() { launchedResultTab = undefined; } };
-  `)(env);
+    return { detachCapture, pendingSaves, resumePendingSaves, releaseIncompleteFirstBlob, storeRecordingChunk, handleRecordingError, stopRecording, cancelRecording, recoverRecording, finalizeRecordingFromChunks, startRecordingSession, recoverInterruptedRecording, ensureCompletedRecordingResult, finishResultAfterTabExit, restartResultWorker() { launchedResultTab = undefined; } };
+  `)(recordingTime, env);
   return { api, session, chrome: env.chrome, parts, results, deleted, options, get chunks() { return chunks; }, get recording() { return recording; }, get state() { return state; }, set state(next) { state = next; } };
 }
+
+test('original recovery caps playback at the last fully stored fragment', async () => {
+  for (const end of [43, 49]) {
+    const f = fixture();
+    f.state = { ...f.state, mode: 'full' };
+    for (const [i, chunk] of f.chunks.entries()) Object.assign(chunk, {
+      extension: 'mp4', mimeType: 'video/mp4', originalStreamStart: 42, originalSavedThrough: 44 + 2 * i,
+      completesBlob: i === 0,
+    });
+    await f.api.detachCapture('clip', 7, 9000, { originalStreamEnd: end });
+    assert.equal(await f.api.recoverRecording('clip', 9000), true);
+    assert.equal(f.parts[0].originalStreamEnd, Math.min(end, 44));
+    assert.equal(f.recording.activeDurationMs, (Math.min(end, 44) - 42) * 1000);
+  }
+});
+
+test('a recovered prefix only subtracts pauses present in the last complete chunk', async () => {
+  for (const pausedMs of [0, 250]) {
+    const f = fixture();
+    f.chunks[0].pausedMs = pausedMs;
+    f.chunks[1].pausedMs = 750;
+    f.chunks[1].completesBlob = false;
+    await f.api.detachCapture('clip', 7, 5000, { pausedMs: 3000 });
+    assert.equal(await f.api.recoverRecording('clip', 5000), true);
+    assert.equal(f.recording.endedAt, 1000);
+    assert.equal(f.recording.activeDurationMs, 1000 - pausedMs);
+    assert.equal(await f.parts[0].blob.text(), 'saved');
+  }
+});
+
+test('pause snapshots work without a stop message, and older checkpoints still use stop metadata', async () => {
+  for (const legacy of [false, true]) {
+    const f = fixture();
+    if (legacy) await f.api.detachCapture('clip', 7, 5000, { pausedMs: 320 });
+    else f.chunks.at(-1).pausedMs = 320;
+    assert.equal(await f.api.recoverRecording('clip', 5000), true);
+    assert.equal(f.recording.activeDurationMs, 1680);
+  }
+});
 
 test('a failed later checkpoint must preserve previously saved recording data', async () => {
   const f = fixture();
@@ -123,12 +174,181 @@ test('startup inspection detected after the first checkpoint reaches the saved s
   }
 });
 
+test('a detached save recovers after a storage failure without touching the next recording', async () => {
+  const f = fixture({ failFinalize: true });
+  f.state = { ...f.state, mode: 'full' };
+  f.chunks[0].originalStreamFallback = true;
+  assert.equal((await f.api.detachCapture('clip', 8, 1900)).ok, false);
+  assert.equal((await f.api.detachCapture('clip', 7, 1900)).ok, true);
+  assert.equal(f.state.status, 'idle');
+  const active = { status: 'recording', recordingId: 'next', mode: 'region', tabId: 7, startedAt: 2500 };
+  f.state = active;
+  assert.equal(await f.api.recoverRecording('clip', 1900), false);
+  assert.equal(f.chunks.length, 2);
+  assert.equal((await f.api.pendingSaves()).length, 1);
+  assert.deepEqual(f.state, active);
+  f.options.failFinalize = false;
+  f.api.restartResultWorker();
+  await f.api.resumePendingSaves();
+  assert.equal(await f.parts[0].blob.text(), 'savedsaved');
+  assert.equal(f.parts[0].captureMethod, 'screen');
+  assert.equal(f.recording.endedAt, 1900);
+  assert.equal(f.results.length, 1);
+  assert.equal(f.results[0].active, false);
+  assert.deepEqual(await f.api.pendingSaves(), []);
+  assert.deepEqual(f.state, active);
+  await f.api.finalizeRecordingFromChunks('clip', 3000);
+  assert.deepEqual(f.state, active);
+  assert.equal(f.results.length, 1);
+});
+
 test('a delayed stop must not finalize a newer recording', async () => {
   const f = fixture();
   assert.equal((await f.api.stopRecording('older-clip')).ok, true);
   assert.equal(f.state.status, 'recording');
   assert.equal(f.parts.length, 0);
   assert.equal(f.results.length, 0);
+});
+
+function successiveCaptures(options = {}) {
+  const checkpoints = new Map();
+  const f = fixture({ checkpoints, ...options });
+  checkpoints.set('clip', f.chunks);
+  checkpoints.set('next', f.chunks.map(chunk => ({
+    ...chunk, id: 'next:' + chunk.index, recordingId: 'next', createdAt: 2500,
+    capturedAt: 2500 + 1000 * chunk.index, blob: new Blob(['second']),
+  })));
+  return { f, checkpoints, next: { status: 'recording', recordingId: 'next', tabId: 7, startedAt: 2500, mode: 'full' } };
+}
+
+test('startup never recovers a live owner or a recording started while restoring another job', async () => {
+  for (const alreadyRecording of [false, true]) {
+    const { f, checkpoints, next } = successiveCaptures();
+    await f.api.detachCapture('clip', 7, 1900);
+    if (alreadyRecording) f.state = { ...next };
+    f.chrome.tabs.sendMessage = (_tabId, msg, reply) => {
+      if (!alreadyRecording && msg.recordingId === 'clip') f.state = { ...next };
+      reply({ ok: true, data: msg.recordingId === 'next' });
+    };
+    await f.api.recoverInterruptedRecording();
+    assert.deepEqual(f.state, next);
+    assert.equal(checkpoints.get('next').length, 2);
+    assert.deepEqual(f.results.map(tab => new URL(tab.url).searchParams.get('id')), ['clip']);
+    assert.equal(f.results[0].active, false);
+  }
+});
+
+test('failed finalization retains the exact stop time and final metadata on retry and restart', async () => {
+  for (const original of [false, true]) for (const restart of [false, true]) {
+    const f = fixture({ failFinalize: true });
+    f.state = { ...f.state, mode: 'full' };
+    if (original) for (const chunk of f.chunks) {
+      Object.assign(chunk, { mimeType: 'video/mp4', extension: 'mp4', originalStreamStart: 42 });
+    }
+    const stop = original ? { originalStreamEnd: 44 } : { inspectStartup: true };
+    const final = original ? { originalStreamEnd: 43.9 } : { repairVideoGaps: true, startupTrimSeconds: 1.5 };
+    await f.api.detachCapture('clip', 7, 1900, original ? stop : { ...stop, pausedMs: 375 });
+    await assert.rejects(f.api.finalizeRecordingFromChunks('clip', 2000, final), /Storage full/);
+    f.options.failFinalize = false;
+    if (restart) {
+      f.api.restartResultWorker();
+      await f.api.resumePendingSaves();
+    } else assert.equal((await f.api.handleRecordingError({ recordingId: 'clip', error: 'Storage full' })).ok, true);
+    assert.equal(f.recording.endedAt, 1900);
+    assert.equal(f.recording.activeDurationMs, original ? 1900 : 1525);
+    for (const [key, value] of Object.entries({ ...stop, ...final })) assert.equal(f.parts[0][key], value, key);
+    assert.equal(await f.parts[0].blob.text(), 'savedsaved');
+  }
+});
+
+test('stop metadata survives tab exit even before the final message arrives', async () => {
+  const f = fixture();
+  f.state = { ...f.state, mode: 'full' };
+  await f.api.detachCapture('clip', 7, 1900, { startupTrimSeconds: 1.5, repairVideoGaps: true });
+  await f.api.resumePendingSaves();
+  assert.equal(f.recording.endedAt, 1900);
+  assert.equal(f.parts[0].startupTrimSeconds, 1.5);
+  assert.equal(f.parts[0].repairVideoGaps, true);
+});
+
+test('automatic split uses settings saved at stop even after the user changes preferences', async () => {
+  const settings = { enableAutoSplitRecording: true, autoSplitMode: 'size', autoSplitAfterSeconds: 60,
+    autoSplitMaxMegabytes: 42, autoSplitFormat: 'webm', enableAutoDownloadSplit: true };
+  const f = fixture({ settings });
+  await f.api.detachCapture('clip', 7, 1900);
+  f.options.settings = { enableAutoSplitRecording: false, autoSplitMode: 'interval', autoSplitAfterSeconds: 90 };
+  await f.api.finalizeRecordingFromChunks('clip', 1900);
+  const params = new URL(f.results[0].url).searchParams;
+  for (const [key, value] of Object.entries(settings)) {
+    assert.equal(params.get(key === 'enableAutoSplitRecording' ? 'autoSplit' : key), value === true ? '1' : String(value));
+  }
+});
+
+test('an abandoned offscreen document does not prevent the next automatic download', async () => {
+  const f = fixture({ focus: false, autoDownload: true });
+  const { chrome } = f;
+  let documentUrl = 'chrome-extension://test/result/result.html?id=abandoned&background=1';
+  chrome.runtime.ContextType.OFFSCREEN_DOCUMENT = 'OFFSCREEN_DOCUMENT';
+  chrome.runtime.getContexts = async ({ contextTypes }) =>
+    contextTypes.includes('OFFSCREEN_DOCUMENT') && documentUrl ? [{ documentUrl }] : [];
+  chrome.offscreen = {
+    Reason: {},
+    async createDocument({ url }) {
+      assert.equal(documentUrl, undefined);
+      documentUrl = url;
+    },
+    async closeDocument() { documentUrl = undefined; },
+  };
+  await f.api.detachCapture('clip', 7, 1900);
+  await f.api.finalizeRecordingFromChunks('clip', 1900);
+  assert.equal(new URL(documentUrl).searchParams.get('id'), 'clip');
+  assert.equal(f.results.length, 0);
+});
+
+test('automatic downloads follow stop order and a failed write lets other clips proceed', async () => {
+  for (const failFirst of [false, true]) {
+    const { f, next } = successiveCaptures({ focus: false, autoDownload: true });
+    const { chrome } = f;
+    const launched = [];
+    let documentUrl, status;
+    chrome.runtime.ContextType.OFFSCREEN_DOCUMENT = 'OFFSCREEN_DOCUMENT';
+    chrome.runtime.getContexts = async ({ contextTypes }) =>
+      contextTypes.includes('OFFSCREEN_DOCUMENT') && documentUrl ? [{ documentUrl }] : [];
+    chrome.runtime.sendMessage = async () => status;
+    chrome.offscreen = {
+      Reason: {},
+      async createDocument({ url }) {
+        assert.equal(documentUrl, undefined);
+        documentUrl = url;
+        status = 'busy';
+        launched.push(new URL(url).searchParams.get('id'));
+      },
+      async closeDocument() { documentUrl = undefined; },
+    };
+    await f.api.detachCapture('clip', 7, 1900);
+    f.state = next;
+    await f.api.detachCapture('next', 7, 4490);
+    await f.api.finalizeRecordingFromChunks('next', 4490);
+    assert.deepEqual(launched, []);
+    if (failFirst) {
+      f.options.failFinalize = true;
+      assert.equal(await f.api.recoverRecording('clip', 1900), false);
+      assert.deepEqual(launched, ['next']);
+      f.options.failFinalize = false;
+      await f.api.resumePendingSaves();
+      assert.deepEqual(launched, ['next']);
+    } else {
+      await f.api.finalizeRecordingFromChunks('clip', 1900);
+      assert.deepEqual(launched, ['clip']);
+    }
+    status = 'complete';
+    await f.api.ensureCompletedRecordingResult();
+    assert.deepEqual(launched, failFirst ? ['next', 'clip'] : ['clip', 'next']);
+    status = 'complete';
+    await f.api.ensureCompletedRecordingResult();
+    assert.deepEqual(await f.api.pendingSaves(), []);
+    assert.deepEqual(await Promise.all(f.parts.map(p => p.blob.text())), ['secondsecond', 'savedsaved']);
+  }
 });
 
 test('a lost finalization reply does not turn a saved clip into a failure', async () => {

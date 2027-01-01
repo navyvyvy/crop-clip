@@ -91,6 +91,8 @@ export interface RecordingRecord {
   id: string;
   createdAt: number;
   endedAt: number;
+  // Media duration before gap repair, when it differs from wall time.
+  activeDurationMs?: number;
   totalSize: number;
   actualExtension: RecordingFormat;
 }
@@ -129,6 +131,8 @@ export interface RecordingChunkRecord {
   baseName: string;
   createdAt: number;
   capturedAt: number;
+  pausedMs?: number;
+  originalSavedThrough?: number;
   completesBlob?: boolean;
   frameRate?: number;
   videoBitsPerSecond?: number;
