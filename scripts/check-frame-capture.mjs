@@ -739,10 +739,16 @@ try {
 } finally {
   Date.now = realDateNow;
 }
-for (const [previous, gap, expected] of [[0.5, 0.3, false], [1, 0.1, false], [1, 0.2, true]]) {
+for (const [previous, gap, expected] of [
+  [0.5, 0.3, false], [1, 0.1, false], [1, 0.119, false], [1, 0.12, true],
+  [23.876, 0.154, true], [29.228, 0.127, true], [1, 0.2, true],
+]) {
   const frames = [previous, previous + gap, previous + gap + 0.03];
   assert.equal(isRecordingGap(previous, gap), expected);
   assert.equal(findRepairableVideoGaps(frames, 30, { opening: false, middle: true }).length, Number(expected));
 }
+const slowSource = Array.from({ length: 16 }, (_, i) => 1 + i * 0.15);
+assert.deepEqual(findRepairableVideoGaps(slowSource, 30, { opening: false, middle: true }), [],
+  'do not shorten a continuously low frame rate source');
 console.log('recording timeline and encoder gap checks passed');
 console.log('frame capture color path, backpressure and cleanup checks passed');

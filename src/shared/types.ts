@@ -161,7 +161,9 @@ export const STARTUP_SHORT_STALL_SECONDS = 0.09;
 export const STARTUP_SHORT_STALL_WINDOW_SECONDS = 1;
 export const STARTUP_STALL_WINDOW_SECONDS = 2.5;
 export const STARTUP_TRIM_MAX_SECONDS = 5;
-export const WEBM_REPAIR_MIN_GAP_SECONDS = 0.18;
+// Leave normal 30fps jitter (up to three intervals) intact. A player stall
+// can leave isolated 120–179ms gaps even after the encoder catches up.
+export const WEBM_REPAIR_MIN_GAP_SECONDS = 0.12;
 export const WEBM_REPAIR_MIN_OPENING_SECONDS = 0.75;
 export const MIN_MULTI_REGION_COUNT = 2;
 export const MAX_MULTI_REGION_COUNT = 4;
