@@ -586,7 +586,10 @@ async function repairRecordedGaps(part: LoadedPart, opening: boolean, middle: bo
         "-abort_on", "empty_output", "-f", "null", "-"]) !== 0) return;
       const blob = await readEditOutput(ffmpeg, name, getConvertedMimeType(format), output);
       if (!blob.size) return;
-      const mimeType = hasAudio && format === RECORDING_FORMAT.mp4 ? blob.type : part.mimeType;
+      // The video was copied. Retain the original avc1/hvc1 profile even
+      // when replacing Opus audio in an MP4 with AAC.
+      const mimeType = hasAudio && format === RECORDING_FORMAT.mp4
+        ? part.mimeType.replace(/\bopus\b/i, "mp4a.40.2") : part.mimeType;
       return await savePreparedPart({ ...part, blob, mimeType, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
         inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined,
         removedVideoGapSeconds: (part.removedVideoGapSeconds ?? 0) + getRemovedGapSeconds(gaps), seekMetadataVersion: SEEK_METADATA_VERSION }, Boolean(output));

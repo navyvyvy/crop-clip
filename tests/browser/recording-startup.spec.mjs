@@ -18,7 +18,9 @@ for (const { name, rewind = false, replace = false } of [
       const code = await ffmpeg.exec([
         '-f', 'lavfi', '-i', `testsrc2=size=320x180:rate=30:duration=${duration}`,
         '-f', 'lavfi', '-i', `sine=duration=${duration}`,
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '240', '-sc_threshold', '0', '-c:a', 'aac',
+        // Keep the ready fixture small enough for Playwright to deliver the
+        // whole 8-second fragment within the real 150ms discovery window.
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '128k', '-g', '240', '-sc_threshold', '0', '-c:a', 'aac',
         '-movflags', '+frag_keyframe+empty_moov+default_base_moof', 'source.mp4',
       ]);
       if (code !== 0) throw new Error('Could not encode the broadcast fixture');
@@ -850,6 +852,16 @@ for (const [format, blockRenderer] of [['webm', false], ['webm', true], ['mp4', 
       } finally { await releaseFfmpeg(); }
     });
     expect(saved.originalSize).toBeGreaterThan(0);
+    const notice = result.locator('#gap-repair-notice');
+    await expect(notice).toBeVisible();
+    const movement = await notice.evaluate(element => {
+      const editor = document.querySelector('.trim-editor');
+      const top = editor.getBoundingClientRect().top;
+      element.hidden = true;
+      try { return editor.getBoundingClientRect().top - top; }
+      finally { element.hidden = false; }
+    });
+    expect(movement, 'showing the repair notice must not move the editor').toBeCloseTo(0, 0);
     const backup = result.waitForEvent('download');
     await result.locator('#download-before-repair-button').click();
     const raw = await fs.readFile(await (await backup).path());
@@ -1198,7 +1210,8 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
     const id = crypto.randomUUID(), createdAt = Date.now();
     await putRecording({ id, createdAt, endedAt: createdAt + openingDuration * 1000 + 1300, totalSize: blob.size, actualExtension: format });
     await putPart({ id: `${id}:part:001`, recordingId: id, index: 1, filename, extension: format,
-      mimeType: blob.type, size: blob.size, blob, createdAt, videoBitsPerSecond: 8_500_000, inspectStartup: shortVideo ? undefined : true,
+      mimeType: format === 'mp4' ? 'video/mp4;codecs="avc1,mp4a.40.2"' : blob.type,
+      size: blob.size, blob, createdAt, videoBitsPerSecond: 8_500_000, inspectStartup: shortVideo ? undefined : true,
       startupTrimSeconds: continuous || shortVideo ? 1.4 : undefined, seekMetadataVersion: 1 });
     return id;
   }, { format, scenario });
@@ -1233,11 +1246,12 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
   }
   {
     expect(await result.evaluate(() => window.testStartupVideoCodec)).toBe('copy');
-    const { unchangedStart, removedGapSeconds } = await result.evaluate(async id => {
+    const { unchangedStart, removedGapSeconds, mimeType } = await result.evaluate(async id => {
       const { getPartsByRecordingId, getRecording } = await import('/shared/idb.js');
       const [recording, [part]] = await Promise.all([getRecording(id), getPartsByRecordingId(id)]);
-      return { unchangedStart: recording.createdAt === part.createdAt, removedGapSeconds: part.removedVideoGapSeconds };
+      return { unchangedStart: recording.createdAt === part.createdAt, removedGapSeconds: part.removedVideoGapSeconds, mimeType: part.mimeType };
     }, id);
+    if (format === 'mp4') expect(mimeType).toBe('video/mp4;codecs="avc1,mp4a.40.2"');
     expect(unchangedStart).toBe(true);
     expect(removedGapSeconds).toBeGreaterThan(0.05);
     expect(removedGapSeconds).toBeLessThan(0.15);

@@ -432,17 +432,25 @@ for (const end of ['caught up', 'seek', 'dispose', 'overshoot']) {
 
 const workerSource = fs.readFileSync(new URL('../src/content/software_recording_worker.ts', import.meta.url), 'utf8');
 const workerBody = ts.transpile(workerSource.replace(/^import .*$/gm, ''), { target: ts.ScriptTarget.ES2022 });
-for (const mode of ['supported', 'unsupported', 'busy', 'standard']) {
+for (const mode of ['supported', 'unsupported', 'busy', 'slow-probe', 'slow-flush', 'standard']) {
   const probes = [], attempts = [], failures = [];
+  let resume;
+  const delayed = new Promise(resolve => { resume = resolve; });
   class Encoder {
     static async isConfigSupported({ hardwareAcceleration }) {
       probes.push(hardwareAcceleration);
+      if (mode === 'slow-probe' && hardwareAcceleration === 'prefer-hardware') await delayed;
       return { supported: mode !== 'unsupported' || hardwareAcceleration === 'prefer-software' };
     }
-    constructor({ error }) { this.error = error; attempts.push(this); }
+    constructor({ error, output }) { this.error = error; this.output = output; attempts.push(this); }
     configure(config) { this.config = config; }
     encode(frame) { assert.ok(!frame.closed); this.warmup = frame; }
     async flush() {
+      if (mode === 'slow-flush' && this.config.hardwareAcceleration === 'prefer-hardware') {
+        await delayed;
+        this.output({}, { decoderConfig: { codec: 'obsolete' } });
+        this.error(Error('late hardware failure'));
+      }
       if (mode === 'busy' && this.config.hardwareAcceleration === 'prefer-hardware') {
         const error = Error('encoder session busy');
         this.error(error);
@@ -456,13 +464,17 @@ for (const mode of ['supported', 'unsupported', 'busy', 'standard']) {
     ${workerBody}
     return warmVideoEncoder;
   `)(Encoder, 1_000_000, 30, isFullHdRecordingSize, message => failures.push(message));
-  const encoder = await warm(mode === 'standard' ? { width: 852, height: 480 } : { width: 1920, height: 1080 }, assert.fail);
+  const encoder = await warm(mode === 'standard' ? { width: 852, height: 480 } : { width: 1920, height: 1080 },
+    (_, metadata) => failures.push(metadata));
   assert.deepEqual(probes, mode === 'standard' ? ['prefer-software']
     : mode === 'supported' ? ['prefer-hardware'] : ['prefer-hardware', 'prefer-software']);
   assert.equal(encoder.config.hardwareAcceleration, probes.at(-1));
   assert.equal(encoder.warmup.closed, true);
+  resume();
+  await new Promise(resolve => setImmediate(resolve));
+  if (mode === 'slow-probe') assert.equal(attempts.length, 1);
   assert.deepEqual(failures, [], 'a failed warmup must not abort the active recording');
-  if (mode === 'busy') assert.equal(attempts[0].state, 'closed');
+  if (mode === 'busy' || mode === 'slow-flush') assert.equal(attempts[0].state, 'closed');
   encoder.close();
 }
 

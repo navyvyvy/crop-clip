@@ -87,21 +87,32 @@ async function warmVideoEncoder(config: VideoEncoderConfig, output: EncodedVideo
     for (const hardwareAcceleration of preferences) {
       const candidate = { ...config, hardwareAcceleration };
       let encoder: VideoEncoder | undefined;
+      // Share one deadline across discovery and the first encode. Leave most
+      // of the opening buffer available for a software start on slow drivers.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = hardwareAcceleration === "prefer-hardware" && new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Hardware encoder startup timed out")), 350);
+      });
+      const waitFor = <T>(work: Promise<T>) => deadline ? Promise.race([work, deadline]) : work;
       try {
-        if (!(await VideoEncoder.isConfigSupported(candidate)).supported) continue;
-        encoder = new VideoEncoder({ output, error(error) {
+        if (!(await waitFor(VideoEncoder.isConfigSupported(candidate))).supported) continue;
+        encoder = new VideoEncoder({ output(chunk, metadata) {
+          if (encoder?.state !== "closed") output(chunk, metadata);
+        }, error(error) {
           // flush() rejects initialization failures. Do not also report them
           // to the session while another encoder can still be tried.
           if (encoder === videoEncoder) reportError(error);
         } });
         encoder.configure(candidate);
         encoder.encode(frame, { keyFrame: true });
-        await encoder.flush();
+        await waitFor(encoder.flush());
         return encoder;
       } catch (error) {
         if (encoder && encoder.state !== "closed") encoder.close();
         descriptor = undefined;
         if (hardwareAcceleration === "prefer-software") throw error;
+      } finally {
+        clearTimeout(timer);
       }
     }
     throw new Error("이 환경에서는 H.264 녹화를 지원하지 않습니다.");
