@@ -480,7 +480,7 @@ for (const mode of ['supported', 'unsupported', 'busy', 'slow-probe', 'slow-flus
 
 // Hold the real worker's encode loop behind a busy encoder. Stop while the
 // remaining pictures are still unread, including pictures preceding a pause.
-for (const discard of [false, true]) {
+for (const [discard, delay] of [[false, 0], [true, 0], [false, 80_000], [true, 80_000]]) {
   const frameStart = frames.length;
   const encoded = [], replies = [], audio = [], samples = [];
   let release, releaseAudio;
@@ -519,7 +519,7 @@ for (const discard of [false, true]) {
     started = true;
     return data => onmessage({ data });
   `)(createRecordingTimeline, 1_000_000, 30, encoder, message => replies.push(message), AudioSample, sink);
-  run({ type: 'start', captureStartedAt: Date.now(), tracks: { video: 'frames' } });
+  run({ type: 'start', captureStartedAt: Date.now(), audioDelayUs: delay, tracks: { video: 'frames' } });
   const inputs = [];
   for (let i = 0; i < 10; i++) {
     if (i === 5) {
@@ -562,18 +562,19 @@ for (const discard of [false, true]) {
   release();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(replies.some(r => r.type === 'stopped'), false, 'wait for the audio writer as well as video');
-  assert.deepEqual(audio, [0]);
+  assert.deepEqual(audio, [delay]);
   releaseAudio();
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(samples.every(data => data.closed));
   if (discard) {
-    assert.deepEqual(audio, [0]);
+    assert.deepEqual(audio, [delay]);
     assert.deepEqual(encoded, [], 'an encoder becoming writable cannot revive cancelled work');
     assert.equal(replies.some(r => r.type === 'stopped'), false);
     continue;
   }
   assert.deepEqual(encoded, inputs.map((_, i) => i * 33_000));
-  assert.deepEqual(audio, encoded, 'a slow audio write cannot move older samples past a resume or lose the tail');
+  const expectedAudio = encoded.map(t => t + delay).filter(t => t < encoded.at(-1) + 33_333);
+  assert.deepEqual(audio, expectedAudio, 'keep audio through the final picture, excluding device lookahead past stop');
   assert.equal(replies.filter(r => r.type === 'audio-read').length, samples.length);
   assert.ok(inputs.every(frame => frame.closed));
   assert.deepEqual(replies.filter(r => r.type === 'frame-read').map(r => r.detached), inputs.map((_, i) => i !== 0 && i !== 2));

@@ -26,6 +26,8 @@ let pictures: ReadableStreamDefaultController<CapturedPicture> | undefined;
 let audioDelayUs = 0;
 let audioWrites = Promise.resolve();
 const ownedAudio = new Set<AudioSample>();
+const audioTail: Array<{ sample: AudioSample; at: number }> = [];
+let lastPictureUs: number | undefined;
 let capture = Promise.resolve();
 let packets = Promise.resolve();
 let descriptor: VideoDecoderConfig | undefined;
@@ -50,6 +52,7 @@ function discard(): void {
   void videoReader?.cancel().catch(() => {});
   for (const sample of ownedAudio) sample.close();
   ownedAudio.clear();
+  audioTail.length = 0;
   if (videoEncoder.state !== "closed") videoEncoder.close();
   postMessage({ type: "discarded" });
 }
@@ -288,17 +291,30 @@ function enqueueAudio(data: AudioData): void {
     return;
   }
   ownedAudio.add(sample);
-  audioWrites = audioWrites.then(async () => {
-    if (discarded) return;
-    try {
-      // Device latency changes the output only, never the next segment's clock.
-      sample.setTimestamp((timestamp + audioDelayUs) / US_PER_SECOND);
-      await source.add(sample);
-    } finally {
-      if (ownedAudio.delete(sample)) sample.close();
-      postMessage({ type: "audio-read" });
-    }
-  }).catch(reportError);
+  // captureStream can already contain sound the user will only hear after
+  // pressing stop. Keep just the device lookahead (at most 80ms) reversible.
+  audioTail.push({ sample, at: timestamp + audioDelayUs });
+  writeAudioThrough(pictures ? timestamp : Infinity);
+}
+
+function writeAudioThrough(throughUs: number, final = false): void {
+  const source = audioSource;
+  if (!source) return;
+  // Cap the packet count as well, below the input's smallest credit limit.
+  while (audioTail.length && (final || audioTail[0].at <= throughUs || audioTail.length > 16)) {
+    const { sample, at } = audioTail.shift()!;
+    audioWrites = audioWrites.then(async () => {
+      if (discarded) return;
+      try {
+        if (final && at >= throughUs) return;
+        sample.setTimestamp(at / US_PER_SECOND);
+        await source.add(sample);
+      } finally {
+        if (ownedAudio.delete(sample)) sample.close();
+        postMessage({ type: "audio-read" });
+      }
+    }).catch(reportError);
+  }
 }
 
 async function stop(): Promise<void> {
@@ -307,6 +323,10 @@ async function stop(): Promise<void> {
   // Frame messages and stop share the same FIFO. Closing drains submitted
   // pictures, while cancelling a reader would discard the encoder backlog.
   pictures?.close();
+  // Use the last accepted picture, including queued frames awaiting encode.
+  // Preserve the first packet even for a clip shorter than the output latency.
+  const endUs = lastPictureUs === undefined ? Infinity : Math.max(audioDelayUs + 1, lastPictureUs + FRAME_DURATION_US);
+  writeAudioThrough(endUs, true);
   if (!pictures) await videoReader?.cancel();
   await Promise.all([capture, audioWrites]);
   if (discarded) return;
@@ -328,6 +348,7 @@ addEventListener("message", (event: MessageEvent<WorkerCommand>) => {
       command.frame.close();
       postMessage({ type: "frame-read", direct: command.direct, detached: false });
     } else {
+      lastPictureUs = timestamp;
       ownedFrames.add(command.frame);
       const snapshot = command.detach ? detachSurface(command.frame, timestamp) : undefined;
       pictures.enqueue({ frame: command.frame, timestamp, direct: command.direct, snapshot });
