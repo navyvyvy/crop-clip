@@ -28,13 +28,15 @@ const limit = 64 * 1024 * 1024;
 const writes = [], notices = [], handoffs = [];
 const turns = new Map();
 let releaseWrite, blocked = true, failWrite = false;
+const confirmations = [];
+let confirmation;
 const clock = {
   setTimeout(callback) { const id = Symbol(); turns.set(id, callback); return id; },
   clearTimeout(id) { turns.delete(id); },
 };
 const api = new Function("recordingTime", "sendRuntimeMessage", "showPlayerFeedback", "window", `
   const document = { hidden: false };
-  const CHECKPOINT_REPLY_TIMEOUT_MS = 15000;
+  const CHECKPOINT_REPLY_TIMEOUT_MS = 15000, MILLISECONDS_PER_SECOND = 1000;
   const MAX_RECORDING_MESSAGE_BLOB_BYTES = 8 * 1024 * 1024;
   const MAX_ACTIVE_BACKLOG_SLICE_BYTES = 1024 * 1024;
   const ACTIVE_BACKLOG_WRITE_INTERVAL_MS = 34;
@@ -52,6 +54,10 @@ const api = new Function("recordingTime", "sendRuntimeMessage", "showPlayerFeedb
   if (message.type === "RECORDING_STOPPING") {
     handoffs.push(message);
     return { ok: true };
+  }
+  if (message.type === "CONFIRM_RECORDING_CHUNK") {
+    confirmations.push(message);
+    return confirmation;
   }
   writes.push(message.chunk);
   if (blocked) await new Promise(resolve => { releaseWrite = resolve; });
@@ -204,4 +210,34 @@ assert.equal(handoffs.length, 2, "a disk failure must also free the active recor
 assert.match(failed.checkpointError.message, /disk failure/);
 assert.equal(failed.pendingBytes, 0);
 assert.equal(failed.pendingChunks.length, 0);
+failWrite = false;
+for (const stored of [true, false]) {
+  const before = writes.length;
+  const queued = makeSession();
+  queued.recordingId = "lost-" + stored;
+  confirmation = stored ? { ok: true } : { ok: false, error: "missing chunk" };
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout;
+  blocked = true;
+  try {
+    AbortSignal.timeout = () => deadline.signal;
+    api.queue(queued, new Blob(["abc"]));
+    api.queue(queued, new Blob(["defg"]));
+    await tick();
+    assert.equal(writes.length, before + 1);
+  } finally {
+    AbortSignal.timeout = timeout;
+    blocked = false;
+  }
+  deadline.abort();
+  await queued.checkpointSaveChain;
+  assert.deepEqual(confirmations.at(-1), { type: "CONFIRM_RECORDING_CHUNK", recordingId: queued.recordingId,
+    chunkId: queued.recordingId + ":chunk:000001", index: 1, size: 3 });
+  assert.deepEqual(writes.slice(before).map(item => item.index), stored ? [1, 2] : [1]);
+  assert.equal(queued.stops, stored ? 0 : 1);
+  releaseWrite();
+  await tick();
+  assert.equal(queued.pendingBytes, 0);
+  assert.equal(writes.length, before + (stored ? 2 : 1), "a late reply cannot replay a queued write");
+}
 console.log("recording backpressure checks passed");

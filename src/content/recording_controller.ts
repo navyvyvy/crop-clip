@@ -164,6 +164,7 @@ export function createRecordingController({
       // Keep pacing new chunks that arrive while a failed original probe's backlog
       // drains. Once the queue empties the next save starts at normal speed.
       let drainingBacklog = false;
+      let missedReply = false;
       while (session.pendingChunks.length > 0 && !session.cancelRequested) {
         drainingBacklog ||= session.originalStreamFallback === true && session.pendingChunks.length > 1;
         const { blob, capturedAt, pausedMs, originalSavedThrough } = session.pendingChunks.shift()!;
@@ -180,14 +181,15 @@ export function createRecordingController({
           if (session.cancelRequested) {
             return;
           }
-          const deadline = AbortSignal.timeout(CHECKPOINT_REPLY_TIMEOUT_MS);
+          const deadline = AbortSignal.timeout(missedReply ? MILLISECONDS_PER_SECOND : CHECKPOINT_REPLY_TIMEOUT_MS);
           const chunkIndex = ++session.checkpointIndex;
+          const chunkId = `${session.recordingId}:chunk:${String(chunkIndex).padStart(CHUNK_INDEX_DIGITS, "0")}`;
           const firstChunk = chunkIndex === 1;
           const firstScreenChunk = firstChunk && session.originalStreamStart === undefined;
           const response = await sendCheckpointMessage({
             type: "STORE_RECORDING_CHUNK",
             chunk: {
-              id: `${session.recordingId}:chunk:${String(chunkIndex).padStart(CHUNK_INDEX_DIGITS, "0")}`,
+              id: chunkId,
               recordingId: session.recordingId,
               index: chunkIndex,
               mimeType: session.mimeType,
@@ -209,8 +211,14 @@ export function createRecordingController({
               dataUrl,
             },
           }, AbortSignal.any([session.checkpointAbort.signal, deadline])).catch(error => {
-            if (deadline.aborted && error === deadline.reason) throw new Error("녹화 저장 응답이 늦어 받은 구간을 복구합니다.");
-            throw error;
+            if (!deadline.aborted || error !== deadline.reason || session.checkpointAbort.signal.aborted) throw error;
+            // A lost reply does not imply a failed write. Verify the same ID
+            // without resending the blob or dropping later queued pictures.
+            missedReply = true;
+            return sendCheckpointMessage({
+              type: "CONFIRM_RECORDING_CHUNK", recordingId: session.recordingId, chunkId, index: chunkIndex,
+              size: range.end - range.start,
+            }, AbortSignal.any([session.checkpointAbort.signal, AbortSignal.timeout(CHECKPOINT_REPLY_TIMEOUT_MS)]));
           });
           if (!response.ok) {
             throw new Error(response.error);
@@ -345,9 +353,10 @@ export function createRecordingController({
     const pauseAt = (at: number) => {
       if (session.stopRequested || session.cleanedUp || session.pausedAt !== undefined) return;
       session.pausedAt = at;
-      // The second lookup starts from the first accepted picture. Buffering
-      // before it cannot invalidate a position we haven't sampled yet.
-      if (session.firstFrameAt !== undefined || session.startedAt !== undefined) session.originalProbe?.abort();
+      // The second lookup starts at encoder confirmation, which can arrive
+      // after the first picture. Recheck continuity then, not on a transient
+      // waiting event while the encoder is still starting.
+      if (session.startedAt !== undefined) session.originalProbe?.abort();
       if (session.recorder?.state === "recording") session.recorder.pause();
     };
     const pause = () => pauseAt(Date.now());
@@ -601,8 +610,9 @@ export function createRecordingController({
     const position = bufferedOnly ? command.playback?.position : fallback.firstFramePosition;
     const elapsed = requestedAt === undefined ? Infinity : (now - requestedAt) / MILLISECONDS_PER_SECOND;
     // A seek or source change during setup invalidates the earlier playback position.
-    const continuous = position !== undefined && elapsed >= 0 && elapsed < 3
-      && Math.abs(video.currentTime - (position + elapsed * video.playbackRate)) < 0.25;
+    const aligned = (start: number, seconds: number) =>
+      Math.abs(video.currentTime - (start + seconds * video.playbackRate)) < 0.25;
+    const continuous = position !== undefined && elapsed >= 0 && elapsed < 3 && aligned(position, elapsed);
     // The fallback already owns the beginning. A newer original would silently
     // discard those frames while keeping the earlier timer and filename.
     if (!bufferedOnly && !continuous) return;
@@ -631,7 +641,10 @@ export function createRecordingController({
     }
 
     if (directSession !== fallback || fallback.stopRequested || fallback.cancelRequested || probe.signal.aborted) return;
-    if (video.currentSrc !== src || video.seeking || video.paused) return;
+    if (video.currentSrc !== src || video.seeking || video.paused || fallback.pausedAt !== undefined) return;
+    // A pause spanning encoder confirmation can outlast the lookup itself.
+    // Never replace the captured prefix with a discontinuous original.
+    if (!bufferedOnly && fallback.pausedMs > 0 && !aligned(startTime, elapsed + (Date.now() - now) / MILLISECONDS_PER_SECOND)) return;
     const session = createRecordingSession(command, video, "video/mp4", "mp4");
     session.startedAt = fallback.startedAt;
     session.createdAt = fallback.createdAt;

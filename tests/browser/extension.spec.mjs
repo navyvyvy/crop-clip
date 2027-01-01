@@ -266,11 +266,15 @@ test('screen recording is recovered if a stored checkpoint reply is lost', async
     const [result] = await chrome.scripting.executeScript({ target: { tabId: id }, func: () => globalThis.testCheckpointStored });
     return result.result;
   }, tabId)).toBe(true);
+  // Leave at least two more chunks queued after losing the first reply.
+  await page.waitForTimeout(2500);
   const opened = context.waitForEvent('page', { timeout: 30_000 });
   await page.keyboard.press('e');
   const result = await opened;
   await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30_000 });
   await expect.poll(() => result.locator('#preview-video').evaluate(video => video.videoWidth)).toBeGreaterThan(0);
+  await expect.poll(() => result.locator('#preview-video').evaluate(video =>
+    Number.isFinite(video.duration) ? video.duration : 0)).toBeGreaterThan(2);
   await expect(page.locator('#crop-clip-chzzk-record-time')).toHaveCount(0);
   expect(alerts).toEqual([]);
 });

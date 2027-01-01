@@ -84,6 +84,7 @@ export type RuntimeMessage =
       metadata?: Omit<FinalizeRecordingMessage, "type" | "recordingId" | "endedAt"> }
   | RecordingErrorMessage
   | StoreRecordingChunkMessage
+  | { type: "CONFIRM_RECORDING_CHUNK"; recordingId: string; chunkId: string; index: number; size: number }
   | FinalizeRecordingMessage
   | StreamOffsetRequest
   | DeletionScheduleRequest

@@ -454,7 +454,11 @@ for (const reason of ["ended", "encoder error", "original limit", "unstarted"]) 
   video.dispatchEvent(new Event("waiting"));
   video.dispatchEvent(new Event("playing"));
   assert.equal(probe.signal.aborted, false, "buffering before the first accepted frame must allow the original lookup");
-  session.firstFrameAt = session.startedAt = 1000;
+  session.firstFrameAt = 1000;
+  video.dispatchEvent(new Event("waiting"));
+  video.dispatchEvent(new Event("playing"));
+  assert.equal(probe.signal.aborted, false, "a brief wait before encoder confirmation must not cancel an unstarted lookup");
+  session.startedAt = 1000;
   const events = [];
   session.recorder = {
     state: "recording", dispose() {},

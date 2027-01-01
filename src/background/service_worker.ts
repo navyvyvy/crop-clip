@@ -1,4 +1,4 @@
-import { deleteRecording, deleteRecordingChunks, getChunksByRecordingId, getRecording, getRecordingDeletionCandidates, putChunk, putPart, putRecording } from "../shared/idb.js";
+import { deleteRecording, deleteRecordingChunks, getChunk, getChunksByRecordingId, getRecording, getRecordingDeletionCandidates, putChunk, putPart, putRecording } from "../shared/idb.js";
 import { fail, ok, UNSUPPORTED_RUNTIME_MESSAGE, type ContentCommand, type FinalizeRecordingMessage, type MessageResponse, type PlaybackSource, type PopupCommand, type RecordingErrorMessage, type RuntimeMessage, type StoreRecordingChunkMessage } from "../shared/messages.js";
 import { loadAppState, loadRecordingState, saveRecordingState, updateStoredSettings, waitForSettingsWrites } from "../shared/storage.js";
 import { removeEditOutputs } from "../shared/temporary_outputs.js";
@@ -1213,6 +1213,16 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 
     if (message.type === "STORE_RECORDING_CHUNK") {
       sendResponse(await storeRecordingChunk(message));
+      return;
+    }
+
+    if (message.type === "CONFIRM_RECORDING_CHUNK") {
+      // Wait for the actual transaction, including an in-flight write whose
+      // reply timed out. Never acknowledge a different capture or slice.
+      await checkpointStores.get(message.recordingId);
+      const stored = await getChunk(message.chunkId);
+      sendResponse(stored && stored.recordingId === message.recordingId && stored.index === message.index
+        && stored.blob.size === message.size ? ok() : fail("녹화 조각의 저장을 확인하지 못했습니다."));
       return;
     }
 

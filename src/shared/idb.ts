@@ -94,6 +94,12 @@ export async function putChunk(chunk: RecordingChunkRecord): Promise<void> {
   await transactionDone(tx, "Failed to store recording chunk");
 }
 
+export async function getChunk(chunkId: string): Promise<RecordingChunkRecord | undefined> {
+  const db = await getDb();
+  const tx = db.transaction(CHUNKS_STORE, "readonly");
+  return requestToPromise<RecordingChunkRecord | undefined>(tx.objectStore(CHUNKS_STORE).get(chunkId));
+}
+
 export async function getRecording(recordingId: string): Promise<RecordingRecord | undefined> {
   const db = await getDb();
   const tx = db.transaction(RECORDINGS_STORE, "readonly");
