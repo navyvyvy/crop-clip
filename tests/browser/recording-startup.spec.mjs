@@ -1272,18 +1272,21 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
       return ctx.getImageData(0, 0, 160, 90).data;
     };
     try {
-      const loaded = new Promise((resolve, reject) => { video.onloadeddata = resolve; video.onerror = reject; });
+      // A completed seek can precede the compositor's first picture. Read
+      // the actual paused opening frame, then wait for the next presentation.
+      video.style.cssText = 'position:fixed;top:0;left:0;width:160px;height:90px';
+      document.body.append(video);
+      const presented = () => new Promise((resolve, reject) => {
+        video.onerror = reject;
+        video.requestVideoFrameCallback((_, metadata) => resolve(metadata.mediaTime));
+      });
+      const opening = presented();
       video.src = url;
-      await loaded;
-      {
-        const openingFrame = new Promise(resolve => { video.onseeked = resolve; });
-        video.currentTime = 0.045;
-        await openingFrame;
-      }
+      const firstTime = await opening;
       const first = frame();
-      const seeked = new Promise(resolve => { video.onseeked = resolve; });
+      const seeked = presented();
       video.currentTime = 0.95;
-      await seeked;
+      const nextTime = await seeked;
       const next = frame();
       let redPixels = 0, changedPixels = 0;
       for (let index = 0; index < first.length; index += 4) {
@@ -1292,13 +1295,16 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
           || Math.abs(first[index + 2] - next[index + 2]) > 25) changedPixels++;
       }
       const pixels = first.length / 4;
-      return { openingRedShare: redPixels / pixels, changedShare: changedPixels / pixels, duration: video.duration };
+      return { firstTime, nextTime, openingRedShare: redPixels / pixels, changedShare: changedPixels / pixels, duration: video.duration };
     } finally {
+      video.remove();
       video.removeAttribute('src');
       video.load();
       URL.revokeObjectURL(url);
     }
   }, { data: bytes.toString('base64'), format });
+  expect(frames.firstTime).toBeLessThan(0.09);
+  expect(frames.nextTime).toBeGreaterThan(0.85);
   expect(frames.changedShare).toBeGreaterThan(0.025);
   expect(frames.duration).toBeGreaterThan(0.9);
   expect(frames.openingRedShare, 'retain the original first frame').toBeGreaterThan(0.9);
