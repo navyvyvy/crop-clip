@@ -76,6 +76,29 @@ for (const cancelRequested of [false, true]) {
   assert.equal(stops, 1, "stop the encoder exactly once");
   assert.equal(session.releases, 1, "release capture without waiting for the encoder's stop event");
 }
+{
+  let now = 0, timeout, fired = false;
+  const timers = {
+    clearTimeout(id) { if (timeout?.id === id) timeout = undefined; },
+    setTimeout(run, ms) {
+      assert.equal(timeout, undefined, "replace the previous inactivity timeout");
+      timeout = { id: now + ms, run };
+      return timeout.id;
+    },
+  };
+  const stop = new Function('releaseDirectRecordingCapture', 'window', 'RECORDER_STOP_EVENT_TIMEOUT_MS',
+    `${ts.transpile(stopSource, { target: ts.ScriptTarget.ES2022 })}; return requestDirectPartStop;`)(() => {}, timers, 5000);
+  const session = { recorder: { state: 'recording', stop() {}, dispose() {} }, finishAfterStop(timedOut) { fired = timedOut; } };
+  stop(session);
+  for (now of [4100, 8000, 10300]) {
+    assert.ok(timeout.id > now);
+    session.recorder.ondrain();
+  }
+  assert.equal(timeout.id, 15300, "draining pictures must not be cut off after five seconds in total");
+  assert.equal(fired, false);
+  timeout.run();
+  assert.equal(fired, true, "a stalled worker still reaches recovery");
+}
 console.log("recording cancellation flush checks passed");
 for (const cancelRequested of [false, true]) {
   const session = { cancelRequested, recorder: { state: 'recording', stop() { throw Error('stop failed'); } } };
@@ -578,27 +601,40 @@ const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRe
     refs.cropReads = (refs.cropReads ?? 0) + 1;
     return {};
   };
-  const computeDirectLayout = () => ({ output: { width: 1920, height: 1080 }, placements: [] });
+  const computeDirectLayout = () => {
+    const { videoWidth: width = 1920, videoHeight: height = 1080 } = playerState;
+    return { output: { width, height }, placements: [{ crop: { x: 0, y: 0, width, height }, dw: width, dh: height }] };
+  };
   const selectDirectMimeType = () => ({ mimeType: mimeType ?? 'video/webm', extension: mimeType?.startsWith('video/mp4') ? 'mp4' : 'webm' });
   const getVideoStream = () => new MediaStream(), handleDetachedPlayer = () => {};
   const createVideoFrameCapture = () => nativeCapture ? {
     stream: new MediaStream(), close() {},
-    paint(drawFrame) {
-      if (typeof nativeCapture === 'function') return nativeCapture();
+    paint(drawFrame, reported, mode) {
+      if (typeof nativeCapture === 'function') return nativeCapture({ attached: refs.attached, mode });
       if (nativeCapture === 'fallback') drawFrame();
       return true;
     },
   } : null;
   const handleVideoFrameError = () => {};
   const getCropLayoutKey = () => '', buildBaseName = () => 'recording';
-  const startDirectPart = async () => {};
+  const startDirectPart = async (session) => {
+    refs.attached = true;
+    refs.output = [session.canvas.width, session.canvas.height, session.placements[0].dw, session.placements[0].crop.width];
+    if (playerState.software) {
+      refs.ready = () => {
+        session.startedAt = session.firstFrameAt;
+        session.recorder = { state: 'recording', dispose() {} };
+      };
+    } else if (session.fullPlayer) session.recorder = { state: 'recording' };
+  };
   const watchDirectRecordingSource = () => {}, renderRecordingState = () => {};
   const loadState = async () => ({ recordingState: {} });
   const HIGH_RECORDING_FRAME_RATE = 60, STANDARD_RECORDING_FRAME_RATE = 30, MILLISECONDS_PER_SECOND = 1000;
   const RECORDING_FORMAT = { mp4: "mp4", webm: "webm" };
-  const HTMLMediaElement = { HAVE_CURRENT_DATA: 2 };
+  const HTMLMediaElement = { HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3 };
   ${ts.transpile(startupFunctions.join("\n"), { target: ts.ScriptTarget.ES2022 })}
   return { start: startDirectRecording, refs, timers, firstFrameAt: () => directSession.firstFrameAt,
+    firstFramePosition: () => directSession.firstFramePosition,
     tick(time) { now = time; timers.get(1)(); },
     stop() { releaseDirectRecordingCapture(directSession); },
     finish() { directSession.resolveFinish(); } };
@@ -630,15 +666,44 @@ for (const nativeCapture of [true, 'fallback']) {
   recording.stop(); recording.finish();
 }
 {
-  let frames = 0;
-  const recording = createStartup({ muted: false, volume: 1, readyState: 4, software: true },
-    "video/webm", () => { frames++; return true; });
+  const frames = [];
+  const recording = createStartup({ muted: false, volume: 1, readyState: 4, software: true,
+    videoWidth: 1920, videoHeight: 1080, playbackRate: 1, currentTime: 5 },
+    "video/webm", frame => {
+      frames.push(frame);
+      recording.refs.video.deref().currentTime += 0.1;
+      return true;
+    });
   await recording.start({ recordingId: "opening", fullPlayer: true, region: {}, settings: {} });
-  assert.equal(frames, 0, "no software picture should be queued ahead of the audio capture");
-  assert.equal(recording.firstFrameAt(), undefined);
-  recording.tick(280);
-  assert.equal(frames, 1);
-  assert.ok(recording.firstFrameAt() > 0, "the first picture must also set the recording clock");
+  const opening = { attached: true, mode: "opening" };
+  assert.deepEqual(frames, [opening], "send the current frame immediately after attaching audio");
+  assert.equal(recording.firstFramePosition(), 5, "keep the position captured before the first canvas paint");
+  const first = recording.firstFrameAt();
+  assert.ok(first > 0, "the first picture must also set the recording clock");
+  recording.tick(33);
+  assert.deepEqual(frames[1], opening, "do not pin decoder surfaces while waiting for the worker");
+  recording.refs.ready();
+  recording.tick(66);
+  assert.deepEqual(frames[2], { attached: true, mode: "direct" }, "resume direct delivery once the worker reads frames");
+  assert.equal(recording.firstFrameAt(), first, "worker readiness must not restart the recording clock");
+  recording.stop(); recording.finish();
+}
+{
+  const frames = [];
+  const recording = createStartup({ muted: false, volume: 1, readyState: 4, currentTime: 12 },
+    "video/webm", frame => { frames.push(frame); return frames.length > 1; });
+  await recording.start({ recordingId: "native-opening", fullPlayer: true, region: {}, settings: {} });
+  assert.deepEqual(frames, [{ attached: true, mode: "opening" }], "attach MediaRecorder before submitting the first picture");
+  assert.equal(recording.firstFrameAt(), undefined, "a refused snapshot cannot start the clock");
+  recording.tick(33);
+  assert.ok(recording.firstFrameAt() > 0, "timestamp the first accepted picture");
+  recording.stop(); recording.finish();
+}
+{
+  const recording = createStartup({ muted: false, volume: 1, readyState: 4, software: true,
+    videoWidth: 853, videoHeight: 480, playbackRate: 1 }, "video/webm", "fallback");
+  await recording.start({ recordingId: "standard-quality", fullPlayer: true, region: {}, settings: {} });
+  assert.deepEqual(recording.refs.output, [852, 480, 852, 853], "fit all 853 input columns into the even encoder width");
   recording.stop(); recording.finish();
 }
 const stableRegions = createStartup({ muted: false, volume: 1, readyState: 4, videoWidth: 1920, videoHeight: 1080 });

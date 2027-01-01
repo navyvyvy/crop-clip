@@ -1,8 +1,35 @@
 import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
 
-export const OPENING_BUFFER_MS = 400;
+export const CANVAS_BUFFER_MS = 400;
+export const OPENING_BUFFER_MS = MILLISECONDS_PER_SECOND;
 export const US_PER_MS = 1_000;
 export const US_PER_SECOND = MILLISECONDS_PER_SECOND * US_PER_MS;
+
+// A busy renderer can present several late pictures in quick succession.
+// Keep their media spacing relative to the first accepted picture, without
+// inheriting a stream's absolute timestamps or an earlier playback segment.
+export function createPictureClock() {
+  let anchor: { mediaUs: number; captureUs: number } | undefined;
+  let previousUs = -Infinity;
+  return {
+    reset() { anchor = undefined; previousUs = -Infinity; },
+    timestamp(captureUs: number, mediaUs?: number) {
+      let pts = captureUs;
+      if (mediaUs === undefined) {
+        anchor = undefined;
+      } else {
+        anchor ??= { mediaUs, captureUs };
+        pts = anchor.captureUs + mediaUs - anchor.mediaUs;
+        if (pts <= previousUs || pts > captureUs + 100_000 || pts < captureUs - OPENING_BUFFER_MS * US_PER_MS) {
+          anchor = { mediaUs, captureUs };
+          pts = captureUs;
+        }
+      }
+      previousUs = Math.max(previousUs + US_PER_MS, pts);
+      return previousUs;
+    },
+  };
+}
 
 // A source may count a playback pause, restart its timestamps, or change its
 // clock origin. Both tracks anchor their first sample to the same player time.
@@ -10,6 +37,7 @@ export function createRecordingTimeline(startedAt: number) {
   let paused = false;
   let segment = 0;
   let segmentStartUs = 0;
+  let resumeVideoUs: number | undefined;
   let origin = workerTime(startedAt);
   let receivedSample = false;
 
@@ -31,7 +59,10 @@ export function createRecordingTimeline(startedAt: number) {
       const first = currentSegment !== segment;
       if (first) {
         currentSegment = segment;
-        offsetUs = Math.max(nextUs, segmentStartUs) - sourceUs;
+        // Direct pictures share the main thread's clock. Waiting for a repaint
+        // after resume must not shift the entire segment ahead of the audio.
+        const anchor = sampleDurationUs === undefined ? resumeVideoUs : undefined;
+        offsetUs = Math.max(nextUs, segmentStartUs) - (anchor ?? sourceUs);
       }
 
       let pts = sourceUs + offsetUs;
@@ -58,11 +89,12 @@ export function createRecordingTimeline(startedAt: number) {
     video: track(),
     audio: track(),
     pause() { paused = true; },
-    resume(at: number, elapsedMs: number) {
+    resume(at: number, elapsedMs: number, videoClockUs?: number) {
       if (!paused) return;
       paused = false;
       segment++;
       segmentStartUs = Math.round(elapsedMs * US_PER_MS);
+      resumeVideoUs = videoClockUs;
       origin = workerTime(at);
     },
   };

@@ -214,8 +214,9 @@ async function observeRecordingStartup(worker, holdHardwareDiscovery = false) {
           document.documentElement.dataset.softwarePreparationRejected = '';
           throw new Error('Injected software recorder preparation failure');
         }
+        if (message?.type === 'frame' && timing.starts.at(-1)?.engine === 'software') timing.starts.at(-1).pictures++;
         if (message?.type === 'start' && message.tracks?.video) {
-          const sample = { began: performance.now(), firstChunk: null, mimeType: '', engine: 'software' };
+          const sample = { began: performance.now(), firstChunk: null, mimeType: '', engine: 'software', pictures: 0 };
           timing.starts.push(sample);
           this.addEventListener('message', ({ data }) => {
             if (data.type === 'started') sample.mimeType = data.mimeType;
@@ -237,6 +238,43 @@ async function readRecordingStartup(worker, url = 'https://chzzk.naver.com/exten
     return result;
   }, url);
 }
+
+test('queued canvas pictures keep their own pixels until the worker is ready', async ({ extension }) => {
+  const { context, worker } = extension;
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${new URL(worker.url()).host}/result/result.html`);
+  const colors = await page.evaluate(async () => {
+    const { createVideoFrameCapture } = await import('/content/frame_capture.js');
+    const source = document.createElement('video');
+    const canvas = new OffscreenCanvas(320, 180);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const capture = createVideoFrameCapture(source, error => { throw error; }, 1000 / 30);
+    const frames = [];
+    const queue = capture.connectWorker({ postMessage({ frame }) { frames.push(frame); } });
+    try {
+      for (const color of ['red', 'lime', 'blue', 'white']) {
+        capture.paint(() => {
+          ctx.fillStyle = color;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          return canvas;
+        });
+      }
+      ctx.fillStyle = 'black';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      queue.start();
+      const read = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+      return frames.map(frame => {
+        read.drawImage(frame, 0, 0, 1, 1);
+        return [...read.getImageData(0, 0, 1, 1).data.slice(0, 3)].map(c => Number(c > 128));
+      });
+    } finally {
+      for (const frame of frames) frame.close();
+      capture.close();
+    }
+  });
+  await page.close();
+  expect(colors).toEqual([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]);
+});
 
 test('recording keeps the opening frames when the display clock is rounded', async ({ extension }) => {
   const { worker, page } = extension;
@@ -492,9 +530,14 @@ function sampleColorBars(video) {
   return samples;
 }
 
-for (const [format, label, fallback = false] of [['webm', 'WebM'], ['mp4', 'MP4'], ['webm', 'WebM original fallback', true]]) test(`${label} download preserves the source playback colors`, async ({ extension }, testInfo) => {
+for (const [format, label, fallback = false, standard = false] of [
+  ['webm', 'WebM'], ['mp4', 'MP4'], ['webm', 'WebM original fallback', true],
+  ['webm', '480p WebM original fallback', true, true],
+]) test(`${label} download preserves the source playback colors`, async ({ extension }, testInfo) => {
   const { context, page, worker } = extension;
-  const source = await makeContinuitySource(context, worker, 4, 'smptehdbars=size=1920x1080:rate=30', fallback);
+  // Chromium displays this anamorphic stream at the live player's 853×480.
+  const bars = standard ? 'smptehdbars=size=640x480:rate=30,setsar=4/3' : 'smptehdbars=size=1920x1080:rate=30';
+  const source = await makeContinuitySource(context, worker, 4, bars, fallback);
   if (fallback) {
     await observeRecordingStartup(worker);
     await page.evaluate(() => history.pushState({}, '', '/live/hd-fallback'));
@@ -511,6 +554,7 @@ for (const [format, label, fallback = false] of [['webm', 'WebM'], ['mp4', 'MP4'
     element.loop = true;
     await element.play();
   }, source);
+  if (standard) expect(await video.evaluate(element => element.videoWidth)).toBe(853);
   const expected = await video.evaluate(sampleColorBars);
   await page.keyboard.press('e');
   const button = page.locator('#crop-clip-chzzk-record-button');
@@ -534,8 +578,14 @@ for (const [format, label, fallback = false] of [['webm', 'WebM'], ['mp4', 'MP4'
     await expect(result.locator('#capture-fallback')).toBeVisible();
     const { video: times, audio, decodeResult } = await inspectContinuityDownload(result, bytes, format);
     expect(decodeResult).toBe(0);
+    const { starts } = await readRecordingStartup(worker, page.url());
+    expect(starts).toHaveLength(1);
+    expect(starts[0].pictures).toBeGreaterThan(0);
+    expect(times, 'every submitted picture must survive stop and download').toHaveLength(starts[0].pictures);
+    expect(times[0], 'the first picture must be present at the start of the downloaded file').toBeLessThan(0.04);
     expect(times.at(-1) - times[0]).toBeGreaterThan(4.5);
-    expect(Math.abs(times.at(-1) - audio.at(-1).end)).toBeLessThan(0.25);
+    const endTimes = { video: times.at(-1), audio: audio.at(-1).end };
+    expect(Math.abs(endTimes.video - endTimes.audio), JSON.stringify(endTimes)).toBeLessThan(0.25);
     expect(times.length / (times.at(-1) - times[0])).toBeGreaterThan(24);
   }
   await result.evaluate(async ({ format, encoded }) => {
@@ -549,7 +599,9 @@ for (const [format, label, fallback = false] of [['webm', 'WebM'], ['mp4', 'MP4'
     await clip.play();
     await new Promise(resolve => clip.requestVideoFrameCallback(resolve));
   }, { format, encoded: bytes.toString('base64') });
-  const actual = await result.locator('#test-saved-clip').evaluate(sampleColorBars);
+  const savedClip = result.locator('#test-saved-clip');
+  if (standard) expect(await savedClip.evaluate(element => [element.videoWidth, element.videoHeight])).toEqual([852, 480]);
+  const actual = await savedClip.evaluate(sampleColorBars);
   const differences = actual.map((channel, index) => Math.abs(channel - expected[index]));
   const maxDifference = Math.max(...differences);
   if (maxDifference > 8) {

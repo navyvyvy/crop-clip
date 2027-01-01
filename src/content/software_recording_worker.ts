@@ -6,17 +6,21 @@ import { createRecordingTimeline, US_PER_SECOND } from "./recording_timeline.js"
 
 const FRAME_DURATION_US = Math.round(US_PER_SECOND / STANDARD_RECORDING_FRAME_RATE);
 
-type SourceTracks = { video: ReadableStream<VideoFrame>; audio?: ReadableStream<AudioData> };
+type CapturedPicture = { frame: VideoFrame; timestamp: number };
+type SourceTracks = { video: ReadableStream<VideoFrame> | "frames"; audio?: ReadableStream<AudioData> };
 type WorkerCommand = { type: "prepare"; width: number; height: number; format: "webm" | "mp4"; bitrate: number; hasAudio: boolean }
   | { type: "start"; captureStartedAt: number; audioDelayUs?: number; tracks: SourceTracks }
+  | ({ type: "frame" } & CapturedPicture)
   | { type: "pause" }
-  | { type: "resume"; at: number; elapsedMs: number }
+  | { type: "resume"; at: number; elapsedMs: number; videoClockUs?: number }
+  | { type: "stop-audio" }
   | { type: "stop" };
 
 let videoEncoder: VideoEncoder;
 let recording: Output;
 let audioSource: AudioSampleSource | undefined;
-let videoReader: ReadableStreamDefaultReader<VideoFrame> | undefined;
+let videoReader: ReadableStreamDefaultReader<VideoFrame> | ReadableStreamDefaultReader<CapturedPicture> | undefined;
+let pictures: ReadableStreamDefaultController<CapturedPicture> | undefined;
 let audioReader: ReadableStreamDefaultReader<AudioData> | undefined;
 let capture = Promise.resolve();
 let packets = Promise.resolve();
@@ -98,8 +102,8 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
   } finally {
     frame.close();
   }
-  await videoEncoder.flush();
-  await recording.start();
+  // The warm-up frame is discarded. Container setup can run during its encode.
+  await Promise.all([videoEncoder.flush(), recording.start()]);
   ready = true;
   postMessage({ type: "ready" });
 }
@@ -121,13 +125,17 @@ async function encodeVideo(): Promise<void> {
   if (!videoReader) return;
   let writing = Promise.resolve();
   const pending: Promise<void>[] = [];
-  while (!stopping) {
-    const { value: frame, done } = await videoReader.read();
+  while (true) {
+    const { value, done } = await videoReader.read();
     if (done) break;
-    if (stopping) { frame.close(); break; }
-    const timestamp = timeline.video(frame.timestamp);
+    const frame = value instanceof VideoFrame ? value : value.frame;
+    if (stopping && !pictures) { frame.close(); break; }
+    const timestamp = value instanceof VideoFrame ? timeline.video(value.timestamp) : value.timestamp;
+    if (pictures) postMessage({ type: "frame-read" });
     if (timestamp === undefined) { frame.close(); continue; }
-    if (frame.format === "NV12" || frame.format === "I420") {
+    // Transferred pictures are already owned by the worker. Reading the
+    // canvas back into JS here can block the audio reader for the whole opening.
+    if (pictures || frame.format === "NV12" || frame.format === "I420") {
       try {
         await writing;
         await encodeFrame(new VideoFrame(frame, { timestamp, duration: FRAME_DURATION_US }));
@@ -184,7 +192,10 @@ async function encodeAudio(audioDelayUs = 0): Promise<void> {
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
-  await Promise.all([videoReader?.cancel(), audioReader?.cancel()]);
+  // Frame messages and stop share the same FIFO. Closing drains submitted
+  // pictures, while cancelling a reader would discard the encoder backlog.
+  pictures?.close();
+  await Promise.all([pictures ? undefined : videoReader?.cancel(), audioReader?.cancel()]);
   await capture;
   await videoEncoder.flush();
   videoEncoder.close();
@@ -197,12 +208,24 @@ async function stop(): Promise<void> {
 addEventListener("message", (event: MessageEvent<WorkerCommand>) => {
   const command = event.data;
   if (command.type === "prepare") void prepare(command).catch(reportError);
+  else if (command.type === "frame") {
+    // Stamp on receipt, in order with pause/resume, before encoding can block.
+    const timestamp = timeline.video(command.timestamp);
+    if (stopping || !pictures || timestamp === undefined) {
+      command.frame.close();
+      postMessage({ type: "frame-read" });
+    } else {
+      pictures.enqueue({ frame: command.frame, timestamp });
+    }
+  } else if (command.type === "stop-audio") void audioReader?.cancel().catch(reportError);
   else if (command.type === "stop") void stop().catch(reportError);
   else if (command.type === "pause") timeline.pause();
-  else if (command.type === "resume") timeline.resume(command.at, command.elapsedMs);
+  else if (command.type === "resume") timeline.resume(command.at, command.elapsedMs, command.videoClockUs);
   else {
     timeline = createRecordingTimeline(command.captureStartedAt);
-    videoReader = command.tracks.video.getReader();
+    videoReader = command.tracks.video === "frames"
+      ? new ReadableStream<CapturedPicture>({ start(controller) { pictures = controller; } }).getReader()
+      : command.tracks.video.getReader();
     audioReader = command.tracks.audio?.getReader();
     capture = Promise.all([encodeVideo(), encodeAudio(command.audioDelayUs)]).then(() => {});
     void capture.catch(reportError);

@@ -351,7 +351,9 @@ export function createRecordingController({
     const resume = () => {
       if (session.stopRequested || session.cleanedUp || video.paused || session.pausedAt === undefined) return;
       const at = Date.now();
-      session.pausedMs = recordingTime.pausedDurationMs(session, at);
+      const pausedMs = recordingTime.pausedDurationMs(session, at);
+      session.frameCapture?.resume(pausedMs - session.pausedMs);
+      session.pausedMs = pausedMs;
       session.pausedAt = undefined;
       const recorder = session.recorder;
       if (recorder?.state === "paused") {
@@ -385,10 +387,10 @@ export function createRecordingController({
       showPlayerFeedback("H.265를 시작할 수 없어 기본 코덱으로 녹화합니다.", 8_000);
       return startDirectPart(session, false, onStarted);
     };
-    const useSoftware = preferSoftware && session.mimeType.includes("avc1")
-      && session.canvas?.width === 1920 && session.canvas.height === 1080;
-    const software = useSoftware ? await prepareSoftwareRecorder(output, 1920, 1080, session.extension,
-      session.settings.videoBitsPerSecond, session.checkpointAbort.signal, !session.video?.sinkId) : null;
+    const canvas = session.canvas;
+    const software = preferSoftware && session.mimeType.includes("avc1") && canvas
+      ? await prepareSoftwareRecorder(output, canvas.width, canvas.height, session.extension,
+        session.settings.videoBitsPerSecond, session.checkpointAbort.signal, !session.video?.sinkId, session.frameCapture) : null;
     if (!software && preferSoftware && !session.cancelRequested && requiresHardwareDiscovery(session.mimeType, session.extension, useHevc)) {
       await checkDirectRecordingEncoder();
     }
@@ -718,12 +720,16 @@ export function createRecordingController({
 
     const layout = computeDirectLayout(crops);
     const output = layout.output;
+    // CHZZK reports 853×480. Fit the whole picture into the even width
+    // required by the worker's NV12 encoder, keeping both edges visible.
+    if (preferSoftware && output.width > 1 && output.width % 2 && layout.placements.length === 1) {
+      output.width--;
+      layout.placements[0].dw = output.width;
+    }
 
     const canvas = document.createElement("canvas");
     canvas.width = output.width;
     canvas.height = output.height;
-
-    let context: CanvasRenderingContext2D | null = null;
 
     const frameRate = command.settings.enable60fps ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE;
     const frameInterval = MILLISECONDS_PER_SECOND / frameRate;
@@ -732,23 +738,33 @@ export function createRecordingController({
     const frameCapture = useFrameCapture
       ? createVideoFrameCapture(video, handleVideoFrameError.bind(null, command.recordingId), frameInterval)
       : null;
+    const snapshotOnStart = Boolean(command.fullPlayer && frameCapture);
+    // A desynchronized canvas can be overwritten while a queued frame still
+    // refers to it. Transfer ownership of each completed drawing instead.
+    const surface = preferSoftware && frameCapture && typeof OffscreenCanvas !== "undefined"
+      ? new OffscreenCanvas(output.width, output.height) : canvas;
+    let context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
     const paintCanvas = (placements: DirectCropPlacement[]) => {
-      context ??= canvas.getContext("2d", { alpha: false, desynchronized: true });
+      context ??= surface.getContext("2d", { alpha: false, desynchronized: !preferSoftware });
       if (!context) throw new Error("녹화 화면을 준비하지 못했습니다.");
       context.fillStyle = "#000";
       context.fillRect(0, 0, output.width, output.height);
       for (const placement of placements) {
         context.drawImage(video, placement.crop.x, placement.crop.y, placement.crop.width, placement.crop.height, placement.dx, placement.dy, placement.dw, placement.dh);
       }
-      return canvas;
+      return surface;
     };
-    const paintPlacements = (placements: DirectCropPlacement[], frameReported = true, recorder?: DirectRecordingSession["recorder"]) => {
+    const paintPlacements = (placements: DirectCropPlacement[], frameReported = true) => {
       if (frameCapture) {
         const crop = placements[0]?.crop;
-        const allowDirectFrame = (recorder ? "dispose" in recorder : preferSoftware) && command.fullPlayer && video.playbackRate === 1
+        // Only an unscaled full picture can keep its original pixel layout.
+        const { recorder, startedAt } = pending;
+        const opening = snapshotOnStart && startedAt === undefined;
+        const fullSource = command.fullPlayer && video.playbackRate === 1
           && crop?.x === 0 && crop.y === 0 && crop.width === output.width && crop.height === output.height
           && video.videoWidth === output.width && video.videoHeight === output.height;
-        return frameCapture.paint(() => paintCanvas(placements), frameReported, allowDirectFrame);
+        const mode = opening ? "opening" : fullSource && recorder && "dispose" in recorder ? "direct" : "canvas";
+        return frameCapture.paint(() => paintCanvas(placements), frameReported, mode, fullSource);
       }
       canvasTrack?.requestFrame();
       paintCanvas(placements);
@@ -768,9 +784,9 @@ export function createRecordingController({
       canvas.height = 0;
     };
     try {
-      // A software frame sent here can sit in the opening queue before audio
-      // is attached. Only drawFrame may submit it and mark its capture time.
-      if (!video.paused && !(preferSoftware && frameCapture)) paintPlacements(layout.placements);
+      // A generator write before the recorder attaches can delay the first
+      // usable picture. Only drawFrame may submit and timestamp that picture.
+      if (!video.paused && !snapshotOnStart) paintPlacements(layout.placements);
     } catch {
       releaseOutput();
       return { ok: false, error: "녹화 화면을 준비하지 못했습니다." };
@@ -830,18 +846,22 @@ export function createRecordingController({
       try {
         session.resumeOnFrame?.();
         session.startOnFrame?.();
-        if (!paintPlacements(session.placements, frameReported, session.recorder)) return false;
+        // A cold canvas can take time to paint. Keep the position and clock
+        // from the same instant, and commit them only for an accepted frame.
+        const first = !session.startedAt && session.firstFrameAt === undefined
+          && (session.recorder?.state === "recording" || (!session.recorder && session.collectingOpening))
+          ? { at: Date.now(), position: video.currentTime } : undefined;
+        if (!paintPlacements(session.placements, frameReported)) return false;
+        if (first) {
+          session.firstFrameAt = first.at;
+          session.firstFramePosition = first.position;
+          session.confirmFirstFrame?.();
+        }
       } catch (error) {
         failDirectRecordingSession(session, error instanceof Error ? error : new Error("녹화 프레임을 준비하지 못했습니다."));
         return false;
       }
       lastPaintedFrame = frame ?? -1;
-      if (!session.startedAt && session.firstFrameAt === undefined
-        && (session.recorder?.state === "recording" || (!session.recorder && session.collectingOpening))) {
-        session.firstFrameAt = Date.now();
-        session.firstFramePosition = video.currentTime;
-        session.confirmFirstFrame?.();
-      }
       if (startupStartedAt !== undefined) {
         const now = performance.now();
         const elapsedSeconds = (now - startupStartedAt) / MILLISECONDS_PER_SECOND;
@@ -936,7 +956,11 @@ export function createRecordingController({
           void start().catch(error => failDirectRecordingSession(session, error));
         };
       } else {
-        await start();
+        // startDirectPart starts MediaRecorder or attaches the worker's track
+        // processors synchronously. Include this picture before the next repaint.
+        const starting = start();
+        if (snapshotOnStart && drawFrame()) recordFrame(performance.now());
+        await starting;
       }
       if (session.cancelRequested && directSession?.recordingId !== command.recordingId) {
         return { ok: false, error: "녹화 시작이 취소되었습니다." };

@@ -116,6 +116,7 @@ export function releaseDirectRecordingRecorder(session: DirectRecordingSession):
   session.recorder.onstop = null;
   if ("dispose" in session.recorder) {
     session.recorder.ongap = undefined;
+    session.recorder.ondrain = undefined;
     session.recorder.dispose();
   }
   session.recorder = undefined;
@@ -138,7 +139,14 @@ export function requestDirectPartStop(session: DirectRecordingSession): void {
     // An asynchronous encoder failure can set inactive before its final events.
     if (session.recorder.state !== "inactive") session.recorder.stop();
     if (!session.cancelRequested && session.finishAfterStop) {
-      session.stopEventTimer = window.setTimeout(() => session.finishAfterStop?.(true), RECORDER_STOP_EVENT_TIMEOUT_MS);
+      // Slow encoding may take longer than the timeout in total. Recover
+      // only after a full interval with no further pictures or output.
+      const watchStop = () => {
+        window.clearTimeout(session.stopEventTimer);
+        session.stopEventTimer = window.setTimeout(() => session.finishAfterStop?.(true), RECORDER_STOP_EVENT_TIMEOUT_MS);
+      };
+      if ("dispose" in session.recorder) session.recorder.ondrain = watchStop;
+      watchStop();
     }
   } catch (error) {
     // Cancellation discards the result; still finish cleanup if the encoder failed.
