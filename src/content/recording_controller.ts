@@ -345,7 +345,9 @@ export function createRecordingController({
     const pauseAt = (at: number) => {
       if (session.stopRequested || session.cleanedUp || session.pausedAt !== undefined) return;
       session.pausedAt = at;
-      session.originalProbe?.abort();
+      // The second lookup starts from the first accepted picture. Buffering
+      // before it cannot invalidate a position we haven't sampled yet.
+      if (session.firstFrameAt !== undefined || session.startedAt !== undefined) session.originalProbe?.abort();
       if (session.recorder?.state === "recording") session.recorder.pause();
     };
     const pause = () => pauseAt(Date.now());

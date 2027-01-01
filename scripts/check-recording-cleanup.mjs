@@ -450,6 +450,10 @@ for (const reason of ["ended", "encoder error", "original limit", "unstarted"]) 
   const video = Object.assign(new EventTarget(), { readyState: 4, currentTime: 40, paused: false });
   const life = createLifecycle(async () => ({ ok: true }));
   const session = life.start("silent-loop", video);
+  const probe = session.originalProbe = new AbortController();
+  video.dispatchEvent(new Event("waiting"));
+  video.dispatchEvent(new Event("playing"));
+  assert.equal(probe.signal.aborted, false, "buffering before the first accepted frame must allow the original lookup");
   session.firstFrameAt = session.startedAt = 1000;
   const events = [];
   session.recorder = {
@@ -460,6 +464,7 @@ for (const reason of ["ended", "encoder error", "original limit", "unstarted"]) 
   video.currentTime = 41;
   assert.equal(life.sample(2000), true, "slow encoding with moving playback is not a pause");
   assert.equal(life.sample(2300), false, "a frozen clock with no waiting event must pause");
+  assert.equal(probe.signal.aborted, true, "a pause after capture begins invalidates the original lookup");
   assert.equal(life.sample(6500), false);
   assert.equal(life.elapsed(), 1000, "exclude a silent stall from the last known progress");
   video.seeking = true;

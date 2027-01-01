@@ -335,7 +335,8 @@ test('recording timers wait for capture and keep size visible after original fal
       return post.call(this, message, ...args);
     };
   });
-  await prepareVideo(page, 1920, 1080, 5200);
+  // Keep the delayed start and both original probes within one playback cycle.
+  await prepareVideo(page, 1920, 1080, 10_000);
   await page.evaluate(() => history.pushState({}, '', '/live/timing-fixture'));
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${new URL(worker.url()).host}/popup/popup.html`);
@@ -404,14 +405,16 @@ test('recording timers wait for capture and keep size visible after original fal
   }
   await expect(page.locator('html')).toHaveAttribute('data-timing-recorder-ready', '');
   await expect(page.locator('html')).toHaveAttribute('data-fallback-video-bitrate', '8500000/8500000');
+  await page.locator('video').dispatchEvent('waiting');
   await page.waitForTimeout(1_100);
   await expect(popupTime).toHaveText('시작 중');
   await expect(playerTime).toHaveText('시작 중');
+  await page.locator('video').dispatchEvent('playing');
   await page.evaluate(() => document.dispatchEvent(new Event('cropclip-test-start')));
   const runningWithSize = /^약 (?!0\.0 MB)[\d.]+ MB · (?!00:00)\d+:\d+$/;
   await expect(playerTime).toHaveText(runningWithSize);
   await expect(popupTime).toHaveText(runningWithSize);
-  expect(await worker.evaluate(() => Boolean(globalThis.failOriginalProbe))).toBe(true);
+  await expect.poll(() => worker.evaluate(() => Boolean(globalThis.failOriginalProbe))).toBe(true);
   await expect(page.locator('html')).toHaveAttribute('data-screen-recorders', '1');
   await expect(page.locator('html')).toHaveAttribute('data-fallback-chunks', /^(?:[2-9]|\d{2,})$/);
   const startedAt = await worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.startedAt);
