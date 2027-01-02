@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { HEVC_MP4_MIME_TYPES, RECORDING_MIME_CANDIDATES, STARTUP_SHORT_STALL_WINDOW_SECONDS } from "../dist/shared/types.js";
 import { getRegionLimit } from "../dist/shared/normalize.js";
-import { getNextRecordingFrameDeadline } from "../dist/content/frame_capture.js";
+import { createRecordingFrameSampler } from "../dist/content/frame_capture.js";
 import { computeDirectLayout as layoutForCapture, drawRecordingLayout } from "../dist/content/crop_layout.js";
 
 if (!global.gc) {
@@ -645,7 +645,7 @@ console.log("recording border timer cleanup checks passed");
 
 // Exercise the real startup scope: clearing session fields alone cannot detect
 // a pending Promise handler that still retains the drawing closure.
-const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRecordingFrameDeadline", "layoutForCapture", "drawRecordingLayout", "playerState", "mimeType", "nativeCapture", `
+const createStartup = new Function("recordingTime", "getRegionLimit", "createRecordingFrameSampler", "layoutForCapture", "drawRecordingLayout", "playerState", "mimeType", "nativeCapture", `
   let directSession = null, recordingEncoderCheck, savedFirstScreenRecording = false;
   let now = 0;
   const performance = { now: () => now };
@@ -707,7 +707,7 @@ const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRe
     tick(time) { now = time; timers.get(1)(); },
     stop() { releaseDirectRecordingCapture(directSession); },
     finish() { directSession.resolveFinish(); } };
-`).bind(null, recordingTime, getRegionLimit, getNextRecordingFrameDeadline, layoutForCapture, drawRecordingLayout);
+`).bind(null, recordingTime, getRegionLimit, createRecordingFrameSampler, layoutForCapture, drawRecordingLayout);
 for (const allowMutedRecording of [undefined, false, true]) {
   for (const playerState of [{ muted: false, volume: 1 }, { muted: true, volume: 1 }, { muted: false, volume: 0 }]) {
     const recording = createStartup(playerState);

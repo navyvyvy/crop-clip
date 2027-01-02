@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getRemovedGapSeconds, planGapRepair } from "../dist/result/webm_gap_repair.js";
 import { bytesToMegabytes, estimateRangeSize, floorTimeToStep, formatElapsed, getExpectedSplitCount, getNextSizeSplitSeconds, getSplitIntervalForCount, isFullTimeRange, megabytesToBytes, normalizeTimeRange, parseSegmentTimeList, parseTimeInput, snapTimeRangeValue, updateTimeRangeHandle } from "../dist/shared/time_range.js";
 
 for (const [ms, expected] of [[-1000, "00:00"], [59999, "00:59"], [60000, "01:00"], [3600000, "01:00:00"]]) {
@@ -53,3 +54,19 @@ for (const duration of [1.01, 1.201, 1.21, 1.23, 9, 10, 10.03, 10.049, 30.001]) 
   }
 }
 console.log("split preset checks passed");
+
+// A 133ms picture gap would remove about 100ms of speech from a 30fps clip.
+const videoPackets = ["packet,video,1.000", "packet,video,1.133", "packet,video,1.166"];
+const probe = (...rows) => [...videoPackets, ...rows, "stream,video", "format,0"].join("\n");
+const middle = { opening: false, middle: true };
+const silent = planGapRepair(probe(), 30, middle);
+assert.equal(silent.manualOnly, false);
+assert.ok(Math.abs(getRemovedGapSeconds(silent.gaps) - .1) < .001);
+for (const audio of ["stream,audio", "packet,audio,1.080"]) {
+  const offered = planGapRepair(probe(audio), 30, middle);
+  assert.equal(offered.manualOnly, true);
+  assert.deepEqual(offered.gaps, silent.gaps);
+}
+assert.equal(planGapRepair(probe("stream,audio"), 30, { opening: false, middle: false }), undefined);
+assert.throws(() => planGapRepair([...videoPackets, "format,0"].join("\n"), 30, middle), /Incomplete/);
+console.log("audio-safe gap repair checks passed");

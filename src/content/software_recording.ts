@@ -145,8 +145,20 @@ export function bufferRecordingAudio(track: MediaStreamTrack, windowMs: number, 
 
 export type BufferedAudio = ReturnType<typeof bufferRecordingAudio>;
 
+// MediaRecorder accepts a bare H.265 codec name. WebCodecs needs its
+// profile, so keep that MIME on the native path instead of attempting AVC.
+export function getSoftwareVideoCodec(mimeType: string) {
+  const hevc = mimeType.match(/\b(?:hvc1|hev1)(?:\.[\w.]+)?/i)?.[0];
+  if (hevc) return hevc.includes(".") ? { codec: "hevc", profile: hevc } as const : null;
+  return { codec: mimeType.includes("vp9") ? "vp9" : mimeType.includes("vp8") ? "vp8" : "avc" } as const;
+}
+
+export type SoftwareVideoCodec = NonNullable<ReturnType<typeof getSoftwareVideoCodec>>;
+
 export async function prepareSoftwareRecorder(stream: MediaStream, width: number, height: number, format: "webm" | "mp4", bitrate: number, cancel: AbortSignal, defaultOutput = true, frameCapture?: FrameCapture, bufferedAudio?: BufferedAudio, mimeType = "", highRate = false): Promise<SoftwareRecorder | null> {
   if (!softwareRecordingEnabled) return null;
+  const videoCodec = getSoftwareVideoCodec(mimeType);
+  if (!videoCodec) return null;
   const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: ProcessorConstructor }).MediaStreamTrackProcessor;
   const [video] = stream.getVideoTracks();
   const [audio] = stream.getAudioTracks();
@@ -189,7 +201,7 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
         else if (data.type === "error") reject(new Error(data.error));
       };
       worker.onerror = () => reject(new Error("녹화 인코더를 준비하지 못했습니다."));
-      worker.postMessage({ type: "prepare", width, height, format, bitrate, frameRate, mimeType, hasAudio: Boolean(audio) });
+      worker.postMessage({ type: "prepare", width, height, format, bitrate, frameRate, videoCodec, hasAudio: Boolean(audio) });
       // captureStream delivers audio before the player presents its matching picture.
       // Sample the default device in parallel with setup, without routing player audio.
       if (audio && defaultOutput && typeof AudioContext !== "undefined" && "outputLatency" in AudioContext.prototype) {

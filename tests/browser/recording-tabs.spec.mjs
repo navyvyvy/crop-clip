@@ -206,7 +206,8 @@ test('other tabs lock all recording controls and unlock after the owner stops', 
       const parts = await getPartsByRecordingId(id);
       return parts.reduce((seconds, part) => seconds + (part.removedVideoGapSeconds ?? 0), 0);
     });
-    await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeGreaterThan(32 - removedGapSeconds);
+    expect(removedGapSeconds, 'switching tabs must not remove sound from the saved clip').toBe(0);
+    await expect.poll(() => result.locator('#preview-video').evaluate(video => video.duration)).toBeGreaterThan(32);
     await expect.poll(async () => (await state()).status).toBe('idle');
     if (mode === 'full') {
       expect(await storedRegions()).toEqual({ region: null, regions: [] });

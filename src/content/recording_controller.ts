@@ -1,8 +1,8 @@
 import { stopRecordingStream, releaseDirectRecordingCapture, releaseDirectRecordingRecorder, requestDirectPartStop, type DirectRecordingSession } from "./recording_session.js";
 import * as recordingTime from "../shared/recording_time.js";
 import { getVideoStream, watchPlayerDetachment } from "./player_capture.js";
-import { createVideoFrameCapture, getNextRecordingFrameDeadline } from "./frame_capture.js";
-import { canUseSoftwareRecording, prepareSoftwareRecorder, type BufferedAudio } from "./software_recording.js";
+import { createRecordingFrameSampler, createVideoFrameCapture } from "./frame_capture.js";
+import { canUseSoftwareRecording, getSoftwareVideoCodec, prepareSoftwareRecorder, type BufferedAudio } from "./software_recording.js";
 import type { RecordingOpening } from "./recording_opening.js";
 import { openMatchingOriginalStream, type OriginalStreamProbe } from "./original_stream.js";
 import { computeDirectLayout, drawRecordingLayout, scaleLayout, type DirectCrop, type DirectCropPlacement } from "./crop_layout.js";
@@ -550,10 +550,11 @@ export function createRecordingController({
     return !hevc && (extension === "mp4" || mimeType.includes("avc1"));
   }
 
-  async function prepareDirectRecordingEncoder(settings: Settings, sourceUsesHevc = false, preferSoftware = false): Promise<ReturnType<typeof selectDirectMimeType>> {
+  async function prepareDirectRecordingEncoder(settings: Settings, sourceUsesHevc = false, preferSoftware = false) {
     const mime = selectDirectMimeType(settings, sourceUsesHevc);
+    if (mime.hevc && !getSoftwareVideoCodec(mime.mimeType)) preferSoftware = false;
     if (!preferSoftware && requiresHardwareDiscovery(mime.mimeType, mime.extension, mime.hevc)) await checkDirectRecordingEncoder();
-    return mime;
+    return { ...mime, preferSoftware };
   }
 
   function createRecordingSession(
@@ -790,8 +791,10 @@ export function createRecordingController({
   async function startScreenRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, pending: DirectRecordingSession, opening?: RecordingOpening): Promise<MessageResponse> {
     const originalProbe = pending.originalProbe ? new AbortController() : undefined;
     const sourceUsesHevc = command.settings.recordingCodec === "hevc" && playbackUsesHevc(video);
-    const preferSoftware = canUseSoftwareRecording(video, command.settings, Boolean(command.fullPlayer));
-    const mime = await prepareDirectRecordingEncoder(command.settings, sourceUsesHevc, preferSoftware);
+    const mime = await prepareDirectRecordingEncoder(command.settings, sourceUsesHevc,
+      canUseSoftwareRecording(video, command.settings, Boolean(command.fullPlayer)));
+    const { preferSoftware } = mime;
+    if (!preferSoftware) opening?.close();
     if (pending.cancelRequested) return { ok: false, error: "녹화 시작이 취소되었습니다." };
     if (sourceUsesHevc && !mime.hevc) {
       showPlayerFeedback("이 환경에서 H.265 인코딩을 지원하지 않아 기본 코덱으로 녹화합니다.", 8_000);
@@ -1011,9 +1014,7 @@ export function createRecordingController({
       let lastVideoCallbackAt = drawingStartedAt;
       let lastPaintAt = lastVideoCallbackAt;
       let pausedMs = session.pausedMs;
-      let nextDrawAt: number | undefined;
-      let previousMediaTime = -Infinity;
-      let previousPlaybackRate = 0;
+      const sampleFrame = createRecordingFrameSampler(frameInterval, () => drawFrame(true));
       const recordFrame = (now: number) => {
         if (pausedMs === session.pausedMs && !session.repairVideoGaps && recordingTime.isRecordingGap(
           recordingTime.screenDurationMs(drawingStartedAt, lastPaintAt, session.pausedMs) / MILLISECONDS_PER_SECOND, (now - lastPaintAt) / MILLISECONDS_PER_SECOND)) {
@@ -1025,19 +1026,7 @@ export function createRecordingController({
       const drawOnVideoFrame: VideoFrameRequestCallback = (now, { mediaTime }) => {
         session.drawFrameCallbackId = undefined;
         lastVideoCallbackAt = now;
-        if (!document.hidden) {
-          const playbackRate = Math.abs(video.playbackRate) || 1;
-          if (mediaTime < previousMediaTime || playbackRate !== previousPlaybackRate) nextDrawAt = undefined;
-          previousMediaTime = mediaTime;
-          previousPlaybackRate = playbackRate;
-          // Display refresh can round consecutive 30fps frames to 30ms and 40ms.
-          const frameTime = mediaTime * MILLISECONDS_PER_SECOND / playbackRate;
-          const next = getNextRecordingFrameDeadline(frameTime, nextDrawAt ?? frameTime, frameInterval);
-          if (next !== undefined && drawFrame(true)) {
-            recordFrame(now);
-            nextDrawAt = next;
-          }
-        }
+        if (!document.hidden && sampleFrame(mediaTime, video.playbackRate)) recordFrame(now);
         if (!session.cleanedUp) session.drawFrameCallbackId = video.requestVideoFrameCallback(drawOnVideoFrame);
       };
       if (useVideoCallbacks) session.drawFrameCallbackId = video.requestVideoFrameCallback(drawOnVideoFrame);

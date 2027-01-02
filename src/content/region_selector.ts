@@ -1479,9 +1479,14 @@ function attachBorderControls(border: HTMLDivElement, index: number): () => void
 }
 
 function syncPlaybackAudio(): void {
+  // The current recording owns its input until its final samples are flushed.
+  // Refill a separate bounded history before stop so an immediate restart can
+  // take it without sharing a track with the recording being saved.
   if (!isChzzkPage || document.hidden || !location.pathname.startsWith("/live/")
     || currentRecordingState.recordingElsewhere
-    || currentRecordingState.status === RECORDING_STATUS.recording) return openingCapture.releaseStandby();
+    || (currentRecordingState.status === RECORDING_STATUS.recording && !currentRecordingState.startedAt)) {
+    return openingCapture.releaseStandby();
+  }
   openingCapture.syncPlayback(findPrimaryVideoElement(), playerSettings);
 }
 

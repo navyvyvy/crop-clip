@@ -6,7 +6,7 @@ import { capMp4PlaybackDuration } from "./mp4_duration.js";
 import { readMp4VideoCodec } from "../shared/mp4_boxes.js";
 import { loadFfmpeg, releaseFfmpeg, deleteFfmpegFile, clearFfmpegOutputs, readFfmpegBlob, type FfmpegLike } from "./ffmpeg.js";
 import { getPart, getPartsByRecordingId, getRecording, putPart, putRecording } from "../shared/idb.js";
-import { buildGapRepairAudioFilter, buildGapRepairVideoTimestamps, findRepairableVideoGaps, getRemovedGapSeconds, readGapProbe } from "./webm_gap_repair.js";
+import { buildGapRepairAudioFilter, buildGapRepairVideoTimestamps, getRemovedGapSeconds, planGapRepair, type VideoGap } from "./webm_gap_repair.js";
 import { openEditOutputs } from "../shared/temporary_outputs.js";
 import type { AutoDownloadHandledMessage, DeletionScheduleRequest, MessageResponse } from "../shared/messages.js";
 import { getShortcutKey, isEditableShortcutTarget } from "../shared/shortcuts.js";
@@ -114,6 +114,8 @@ const elements = {
   downloadOriginalButton: document.getElementById("download-original-button") as HTMLButtonElement,
   gapRepairNotice: document.getElementById("gap-repair-notice") as HTMLDivElement,
   downloadBeforeRepairButton: document.getElementById("download-before-repair-button") as HTMLButtonElement,
+  gapRepairOffer: document.getElementById("gap-repair-offer") as HTMLDivElement,
+  downloadRepairedButton: document.getElementById("download-repaired-button") as HTMLButtonElement,
   downloadCurrentButton: document.getElementById("download-current-button") as HTMLButtonElement,
   downloadCurrentLabel: document.getElementById("download-current-label") as HTMLSpanElement,
   closeButton: document.getElementById("close-button") as HTMLButtonElement,
@@ -127,6 +129,7 @@ const elements = {
 let recording: RecordingRecord | null = null;
 
 let parts: LoadedPart[] = [];
+const optionalRepairs = new Map<string, VideoGap[]>();
 let splitSegments: SplitSegment[] = [];
 let autoSplitSettings: Settings | undefined;
 let removeSplitOutput: (() => Promise<void>) | undefined;
@@ -558,7 +561,22 @@ async function makeWebmSeekable(part: LoadedPart): Promise<LoadedPart> {
   }
 }
 
-async function repairRecordedGaps(part: LoadedPart, opening: boolean, middle: boolean): Promise<LoadedPart | undefined> {
+async function renderGapRepair(ffmpeg: FfmpegLike, inputName: string, part: LoadedPart, gaps: VideoGap[],
+  includeAudio: boolean, disk?: FileSystemDirectoryHandle): Promise<Blob> {
+  const format = part.extension;
+  const name = `output-gap-repaired.${format}`;
+  // Bundled libopus crashes on stereo input, including MP4 recorded without AAC support.
+  const audioCodec = format === RECORDING_FORMAT.webm ? "libvorbis" : "aac";
+  const output = disk && await mountEditOutput(ffmpeg, disk, name, crypto.randomUUID());
+  const code = await ffmpeg.exec(["-i", inputName, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", buildGapRepairVideoTimestamps(gaps),
+    ...(includeAudio ? ["-filter_complex", buildGapRepairAudioFilter(gaps), "-map", "[a]", "-c:a", audioCodec] : []),
+    ...(format === RECORDING_FORMAT.webm ? ["-cues_to_front", "1", "-f", getWebmMuxer(part)] : ["-movflags", "+faststart"]), name]);
+  if (code !== 0 || await ffmpeg.exec(["-xerror", "-i", name, "-map", "0:v:0", "-frames:v", "1",
+    "-abort_on", "empty_output", "-f", "null", "-"]) !== 0) throw new ResultError("보정본을 만들지 못했습니다.");
+  return finishConversion(ffmpeg, name, getConvertedMimeType(format), output, "보정 파일이 비어 있습니다.");
+}
+
+async function prepareGapRepair(part: LoadedPart, opening: boolean, middle: boolean): Promise<LoadedPart | undefined> {
   if (!part.blob) return;
   let workspace: Awaited<ReturnType<typeof createEditWorkspace>> | undefined;
   try {
@@ -569,35 +587,24 @@ async function repairRecordedGaps(part: LoadedPart, opening: boolean, middle: bo
         "-show_entries", "packet=codec_type,pts_time:stream=codec_type:format=start_time", "-of", "csv", "-o", probeName, inputName], 8_000);
       const data = await ffmpeg.readFile(probeName);
       await deleteFfmpegFile(ffmpeg, probeName, true);
-      const { frames, hasAudio } = readGapProbe(typeof data === "string" ? data : new TextDecoder().decode(data));
-      const gaps = findRepairableVideoGaps(frames, part.frameRate, {
+      const plan = planGapRepair(typeof data === "string" ? data : new TextDecoder().decode(data), part.frameRate, {
         // Live recordings can have a recovered prefix without a fallback
         // badge. Older fallback files have only the badge. A VOD's frame
         // rate alone must not disable repair of its first stalled picture.
-        opening, middle, preserveAudioStart: hasAudio && (part.preserveAudioStart === true || part.captureMethod === "screen"),
+        opening, middle, preserveAudioStart: part.preserveAudioStart === true || part.captureMethod === "screen",
       });
-      if (!gaps.length) return;
+      if (!plan) return;
+      const { gaps } = plan;
+      if (plan.manualOnly) {
+        optionalRepairs.set(part.id, gaps);
+        return;
+      }
 
       if (part.size >= DISK_OUTPUT_MIN_BYTES) workspace = await createEditWorkspace(part.recordingId);
-      const format = part.extension;
-      const name = `output-gap-repaired.${format}`;
-      // Bundled libopus crashes on stereo input, including MP4 recorded without AAC support.
-      const audioCodec = format === RECORDING_FORMAT.webm ? "libvorbis" : "aac";
-      const output = workspace && await mountEditOutput(ffmpeg, workspace.disk, name);
-      const code = await ffmpeg.exec(["-i", inputName, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", buildGapRepairVideoTimestamps(gaps),
-        ...(hasAudio ? ["-filter_complex", buildGapRepairAudioFilter(gaps), "-map", "[a]", "-c:a", audioCodec] : []),
-        ...(format === RECORDING_FORMAT.webm ? ["-cues_to_front", "1", "-f", getWebmMuxer(part)] : ["-movflags", "+faststart"]), name]);
-      if (code !== 0 || await ffmpeg.exec(["-xerror", "-i", name, "-map", "0:v:0", "-frames:v", "1",
-        "-abort_on", "empty_output", "-f", "null", "-"]) !== 0) return;
-      const blob = await readEditOutput(ffmpeg, name, getConvertedMimeType(format), output);
-      if (!blob.size) return;
-      // The video was copied. Retain the original avc1/hvc1 profile even
-      // when replacing Opus audio in an MP4 with AAC.
-      const mimeType = hasAudio && format === RECORDING_FORMAT.mp4
-        ? part.mimeType.replace(/\bopus\b/i, "mp4a.40.2") : part.mimeType;
-      return await savePreparedPart({ ...part, blob, mimeType, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
+      const blob = await renderGapRepair(ffmpeg, inputName, part, gaps, false, workspace?.disk);
+      return await savePreparedPart({ ...part, blob, size: blob.size, originalBlob: part.originalBlob ?? part.blob,
         inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined,
-        removedVideoGapSeconds: (part.removedVideoGapSeconds ?? 0) + getRemovedGapSeconds(gaps), seekMetadataVersion: SEEK_METADATA_VERSION }, Boolean(output));
+        removedVideoGapSeconds: (part.removedVideoGapSeconds ?? 0) + getRemovedGapSeconds(gaps), seekMetadataVersion: SEEK_METADATA_VERSION }, Boolean(workspace));
     }, "녹화 파일을 확인하는 중입니다.");
   } finally {
     await workspace?.remove().catch(() => {});
@@ -672,12 +679,14 @@ async function prepareRecordedFiles(includeSeekMetadata: boolean): Promise<strin
     const opening = Boolean(source.inspectStartup || source.startupTrimSeconds);
     const middle = source.repairVideoGaps === true;
     // The opening is never cut: only the frozen interval is removed, so the first frame stays.
-    const repaired = opening || middle ? await repairRecordedGaps(source, opening, middle).catch(() => undefined) : undefined;
+    const repaired = opening || middle ? await prepareGapRepair(source, opening, middle).catch(() => undefined) : undefined;
     if (repaired) {
       repairedGaps = true;
       prepared.push(repaired);
     } else {
-      const part = { ...source, inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined };
+      // Keep the probe hints for an optional copy, including after reopening a seekable WebM.
+      const part = optionalRepairs.has(source.id) ? source
+        : { ...source, inspectStartup: undefined, startupTrimSeconds: undefined, repairVideoGaps: undefined };
       prepared.push(includeSeekMetadata && part.extension === RECORDING_FORMAT.webm ? await makeWebmSeekable(part) : part);
     }
   }
@@ -1386,6 +1395,8 @@ function renderActions(): void {
   elements.downloadOriginalButton.hidden = !hasSelectedRange;
   elements.gapRepairNotice.hidden = !parts.some(part => part.originalBlob);
   elements.downloadBeforeRepairButton.disabled = workBusy;
+  elements.gapRepairOffer.hidden = !parts.some(part => optionalRepairs.has(part.id));
+  elements.downloadRepairedButton.disabled = workBusy;
   elements.downloadCurrentLabel.textContent = downloadWhenReady ? "다운로드 예약됨" : hasSelectedRange ? "구간 다운로드" : "다운로드";
   elements.downloadCurrentButton.title = downloadWhenReady ? "다운로드 예약됨" : canQueueDownload
     ? "파일 준비가 끝나면 다운로드" : hasSelectedRange ? "현재 선택 구간 다운로드" : "전체 결과 다운로드";
@@ -1837,6 +1848,21 @@ elements.downloadBeforeRepairButton.addEventListener("click", () => {
   }, "보정 전 파일을 저장하지 못했습니다.");
 });
 
+elements.downloadRepairedButton.addEventListener("click", () => {
+  void runResultJob(async () => {
+    const sources = parts.filter(part => optionalRepairs.has(part.id));
+    if (!sources.length) return;
+    setSplitProgress(0, sources.length);
+    await downloadEditedParts(sources, (part, disk) => withFfmpegInput(part, async (ffmpeg, inputName) => {
+      const gaps = optionalRepairs.get(part.id)!;
+      const source = await renderGapRepair(ffmpeg, inputName, part, gaps, true, disk);
+      const filename = `${getFilenameBase(getRecordingFilename(part.filename))}_보정.${part.extension}`;
+      return { source, filename };
+    }, "끊긴 구간을 줄인 보정본을 만드는 중입니다."));
+    setWorkStatus("보정본 다운로드가 준비되었습니다.");
+  }, "보정본을 다운로드하지 못했습니다.");
+});
+
 elements.closeButton.addEventListener("click", () => {
   restoreSourceTab();
   window.close();
@@ -2217,6 +2243,7 @@ window.addEventListener("pagehide", (event) => {
     splitSegments = [];
     removeSplitOutput = undefined;
     parts = [];
+    optionalRepairs.clear();
     const backup = document.getElementById("download-original-fragments");
     if (backup) backup.onclick = null;
   }

@@ -4,7 +4,7 @@ import ts from 'typescript';
 import { createPictureClock, createRecordingTimeline, OPENING_BUFFER_MS } from '../dist/content/recording_timeline.js';
 import { isRecordingGap, pausedDurationMs, screenElapsedMs } from '../dist/shared/recording_time.js';
 import { isFullHdRecordingSize } from '../dist/shared/types.js';
-import { createVideoFrameCapture, getNextRecordingFrameDeadline, supportsDirectFrameCapture } from '../dist/content/frame_capture.js';
+import { createRecordingFrameSampler, createVideoFrameCapture, supportsDirectFrameCapture } from '../dist/content/frame_capture.js';
 import { keepPlaybackAudio, playbackDelayUs, prependPlaybackAudio } from '../dist/content/recording_audio.js';
 import { findRepairableVideoGaps, readGapProbe } from '../dist/result/webm_gap_repair.js';
 
@@ -31,21 +31,45 @@ assert.deepEqual(findRepairableVideoGaps([0, ...Array.from({ length: 24 }, (_, i
   'the rest of a long freeze is still repairable');
 assert.ok(Math.abs(repaired[0].start - 2 / 30) < 0.00001, 'presentation order must survive reordered and duplicate packets');
 
-for (const sourceFps of [24, 30, 50, 60]) {
-  const interval = 1000 / 30;
-  let deadline = 140;
+for (const target of [30, 60]) for (const sourceFps of [24, 30, 50, 60, 120]) {
+  const sample = createRecordingFrameSampler(1000 / target, () => true);
   let captured = 0;
   for (let index = 0; index < sourceFps * 10; index++) {
-    const next = getNextRecordingFrameDeadline(140 + index * 1000 / sourceFps, deadline, interval);
-    if (next === undefined) continue;
-    deadline = next;
-    captured++;
+    if (sample(.14 + index / sourceFps, 1)) captured++;
   }
-  assert.equal(captured, Math.min(sourceFps, 30) * 10, `${sourceFps} fps input must keep the intended recording cadence`);
+  assert.equal(captured, Math.min(sourceFps, target) * 10, `${sourceFps} fps input must keep the intended ${target} fps cadence`);
 }
-const afterDelay = getNextRecordingFrameDeadline(160, 100, 1000 / 30);
-assert.ok(afterDelay > 160);
-assert.equal(getNextRecordingFrameDeadline(161, afterDelay, 1000 / 30), undefined, 'delayed callbacks must not cause a catch-up burst');
+{
+  // Actual 1080p live callbacks. At 1.03x, missing 40.770 leaves 112.6ms
+  // between pictures even though the player supplied one after 32ms.
+  const sample = createRecordingFrameSampler(1000 / 30, () => true);
+  const input = [37170, 40703, 40720, 40737, 40754, 40770, 40853, 40887, 40903, 40920];
+  assert.deepEqual(input.filter(t => sample(t / 1000, 1.03)), [37170, 40703, 40737, 40770, 40853, 40887, 40920]);
+  assert.equal(sample(40.921, 1), true, 'a speed change must reset the sampling phase');
+  assert.equal(sample(10, 1), true, 'a rewind must reset the sampling phase');
+  assert.equal(sample(10.060, 1), true);
+  assert.equal(sample(10.061, 1), false, 'delayed callbacks must not cause a catch-up burst');
+  assert.equal(sample(10.080, 1), true, 'a delayed callback must not skip the following slot');
+  assert.equal(sample(10.094, 1), false, 'the previous picture is too recent for an early capture');
+  assert.equal(sample(10.100, 1), true);
+  assert.equal(sample(10.128, 1), false);
+  assert.equal(sample(10.130, 1), true);
+  assert.equal(sample(10.135, 1), false, 'a slot can only be used once');
+  let accept = true;
+  const retry = createRecordingFrameSampler(1000 / 30, () => accept);
+  assert.equal(retry(.100, 1), true);
+  accept = false;
+  assert.equal(retry(.132, 1), false);
+  accept = true;
+  assert.equal(retry(.134, 1), true, 'a failed paint must not spend a slot');
+  for (const [time, rate] of [[0, 1], [1, 1.03], [.25, 1.03]]) {
+    accept = false;
+    assert.equal(retry(time, rate), false);
+    accept = true;
+    assert.equal(retry(time + .026, rate), true);
+    assert.equal(retry(time + .030, rate), false, 'only a successful first paint may anchor the sampling phase');
+  }
+}
 
 assert.equal(createVideoFrameCapture({}, () => {}), null, 'unsupported browsers retain canvas recording');
 const frames = [], writers = [], errors = [];
@@ -803,7 +827,36 @@ for (const [discard, delay, aligned] of [[false, 0], [true, 0], [false, 80_000],
 // Load the unbundled worker selector with the capabilities of a supported browser.
 globalThis.CROPCLIP_SOFTWARE_RECORDING_SOURCE = 'available';
 globalThis.MediaStreamTrackProcessor = class {};
-const { canUseSoftwareRecording } = await import('../dist/content/software_recording.js');
+const { canUseSoftwareRecording, getSoftwareVideoCodec, prepareSoftwareRecorder } = await import('../dist/content/software_recording.js');
+{
+  const { createRecordingController } = await import('../dist/content/recording_controller.js');
+  const { prepareDirectRecordingEncoder } = createRecordingController({});
+  const settings = { outputFormat: 'mp4', recordingCodec: 'hevc' };
+  const original = globalThis.MediaRecorder;
+  try {
+    const bare = 'video/mp4;codecs=hvc1,mp4a.40.2';
+    globalThis.MediaRecorder = { isTypeSupported: type => type === bare || type.includes('avc1') };
+    const native = await prepareDirectRecordingEncoder(settings, true, true);
+    assert.equal(native.mimeType, bare, 'retain the supported native H.265 format');
+    assert.equal(native.preferSoftware, false, 'do not start a worker with a missing H.265 profile');
+    assert.equal(await prepareSoftwareRecorder({ getVideoTracks: assert.fail }, 1920, 1080, 'mp4', 8_000_000,
+      new AbortController().signal, true, undefined, undefined, bare), null, 'reject before attaching any tracks');
+    assert.equal(getSoftwareVideoCodec('video/mp4;codecs="hev1,opus"'), null);
+    const avc = await prepareDirectRecordingEncoder(settings, false, true);
+    assert.equal(avc.preferSoftware, true, 'H.265 preference alone must not disable the H.264 worker');
+    assert.deepEqual(getSoftwareVideoCodec(avc.mimeType), { codec: 'avc' });
+    for (const profile of ['hvc1.1.6.L153.B0', 'hev1.1.6.L123.B0']) {
+      globalThis.MediaRecorder = { isTypeSupported: type => type.includes(profile) };
+      const supported = await prepareDirectRecordingEncoder(settings, true, true);
+      assert.equal(supported.preferSoftware, true);
+      assert.deepEqual(getSoftwareVideoCodec(supported.mimeType), { codec: 'hevc', profile });
+    }
+    for (const codec of ['vp8', 'vp9']) assert.deepEqual(getSoftwareVideoCodec('video/webm;codecs=' + codec), { codec });
+  } finally {
+    if (original === undefined) delete globalThis.MediaRecorder;
+    else globalThis.MediaRecorder = original;
+  }
+}
 const fallbackSettings = { enableOriginalStreamRecording: true, outputFormat: 'webm', videoBitsPerSecond: 8_000_000 };
 const standardPlayer = { videoWidth: 853, videoHeight: 480 };
 assert.equal(canUseSoftwareRecording(standardPlayer, fallbackSettings), true);

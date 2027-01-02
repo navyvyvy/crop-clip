@@ -1,7 +1,7 @@
 import { isRecordingGap } from "../shared/recording_time.js";
 import { HIGH_RECORDING_FRAME_RATE, PLAYBACK_AUDIO_PREFIX_SECONDS, STANDARD_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, WEBM_REPAIR_MIN_GAP_SECONDS } from "../shared/types.js";
 
-interface VideoGap {
+export interface VideoGap {
   start: number;
   end: number;
 }
@@ -10,17 +10,29 @@ const MAX_REPAIRS = 8;
 // Require the trailing format row so a timed-out probe cannot produce a partial repair.
 export function readGapProbe(csv: string) {
   const footer = /^format,([^,\r\n]+)/m.exec(csv);
-  if (!footer) throw new Error("Incomplete recording probe");
+  if (!footer || !/^stream,video(?:,|\r?$)/m.test(csv)) throw new Error("Incomplete recording probe");
   const origin = Number(footer[1]) || 0;
   const frames: number[] = [];
   for (const row of csv.matchAll(/^packet,video,([^,\r\n]+)/gm)) {
     const time = Number(row[1]) - origin;
     if (Number.isFinite(time) && time >= 0) frames.push(time);
   }
-  return { frames, hasAudio: /^stream,audio(?:,|\r?$)/m.test(csv) };
+  return { frames, hasAudio: /^(?:stream|packet),audio(?:,|\r?$)/m.test(csv) };
 }
 
-export function findRepairableVideoGaps(timestamps: number[], frameRate: number | undefined, { opening, middle, preserveAudioStart }: { opening: boolean; middle: boolean; preserveAudioStart?: boolean }): VideoGap[] {
+type GapOptions = { opening: boolean; middle: boolean; preserveAudioStart?: boolean };
+
+export function planGapRepair(csv: string, frameRate: number | undefined, options: GapOptions) {
+  const { frames, hasAudio } = readGapProbe(csv);
+  const gaps = findRepairableVideoGaps(frames, frameRate, {
+    ...options, preserveAudioStart: hasAudio && options.preserveAudioStart,
+  });
+  // A frozen picture says nothing about the sound during that interval.
+  // Only a separate, explicitly requested download may shorten an audio track.
+  return gaps.length ? { gaps, manualOnly: hasAudio } : undefined;
+}
+
+export function findRepairableVideoGaps(timestamps: number[], frameRate: number | undefined, { opening, middle, preserveAudioStart }: GapOptions): VideoGap[] {
   // The probe owns this array. Only reordered frames need a presentation-order sort.
   const frames = timestamps;
   if (frames.some((time, index) => index > 0 && time < frames[index - 1])) frames.sort((a, b) => a - b);

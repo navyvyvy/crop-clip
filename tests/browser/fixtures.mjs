@@ -122,6 +122,38 @@ export async function prepareVideo(page, width = 640, height = 360, durationMs =
   }, { width, height, durationMs, mseMimeType, live });
 }
 
+export async function makeContinuitySource(context, worker, duration = 45, videoFilter = 'testsrc2=size=320x180:rate=30', bt709 = false) {
+  const generator = await context.newPage();
+  await generator.goto(`chrome-extension://${new URL(worker.url()).host}/result/result.html`);
+  try { return await generator.evaluate(async ({ duration, videoFilter, bt709 }) => {
+    const { loadFfmpeg, releaseFfmpeg } = await import('/result/ffmpeg.js');
+    const ffmpeg = await loadFfmpeg(() => {});
+    try {
+      const code = await ffmpeg.exec(['-f', 'lavfi', '-i', videoFilter,
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', String(duration),
+        '-c:v', 'libx264', '-preset', 'ultrafast', ...(bt709 ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
+        '-c:a', 'aac', '-movflags', '+faststart', 'source.mp4']);
+      if (code !== 0) throw new Error('Continuity fixture encoding failed');
+      const bytes = await ffmpeg.readFile('source.mp4');
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+      return btoa(binary);
+    } finally { await releaseFfmpeg(); }
+  }, { duration, videoFilter, bt709 }); } finally { await generator.close(); }
+}
+
+export async function playContinuitySource(page, source) {
+  await page.getByRole('button', { name: 'Native', exact: true }).click();
+  const video = page.locator('video');
+  await video.evaluate(async (element, encoded) => {
+    const bytes = Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0));
+    element.src = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
+    element.loop = true;
+    await element.play();
+  }, source);
+  return video;
+}
+
 export async function interceptDownloads(page) {
   await page.evaluate(() => {
     window.testDownloads = [];

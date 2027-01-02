@@ -1,4 +1,5 @@
 import { createPictureClock, CANVAS_BUFFER_MS, OPENING_BUFFER_MS, PLAYER_OPENING_MS, US_PER_MS, US_PER_SECOND } from "./recording_timeline.js";
+import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
 
 // Chrome/Edge expose this API outside lib.dom; unsupported browsers use canvas.
 type FrameTrack = MediaStreamTrack & { writable: WritableStream<VideoFrame> };
@@ -197,11 +198,33 @@ export function supportsDirectFrameCapture(video: HTMLVideoElement): boolean {
   }
 }
 
-export function getNextRecordingFrameDeadline(frameTime: number, deadline: number, interval: number): number | undefined {
-  const elapsed = frameTime - deadline + interval / 8;
-  if (elapsed < 0) return undefined;
-  // Keep the sampling phase when an input frame arrives between two deadlines.
-  return deadline + (Math.floor(elapsed / interval) + 1) * interval;
+export function createRecordingFrameSampler(interval: number, paint: () => boolean) {
+  const tolerance = interval / 8;
+  let deadline: number | undefined;
+  let lastAccepted = -Infinity;
+  let previousMediaTime = -Infinity;
+  let previousRate = 0;
+  return (mediaTime: number, playbackRate: number) => {
+    const rate = Math.abs(playbackRate) || 1;
+    const time = mediaTime * MILLISECONDS_PER_SECOND / rate;
+    if (rate !== previousRate || mediaTime < previousMediaTime) {
+      deadline = undefined;
+      lastAccepted = -Infinity;
+    }
+    previousMediaTime = mediaTime;
+    previousRate = rate;
+    // A live player catching up at 1.03x can deliver an entire frame interval
+    // just before the next slot. Take it only if the last accepted picture is
+    // already due for replacement. Never spend a slot on a rejected paint.
+    const target = deadline ?? time;
+    const elapsed = time - target + tolerance;
+    if (elapsed < 0 && (elapsed < -tolerance || time - lastAccepted < interval - tolerance)) return false;
+    if (!paint()) return false;
+    lastAccepted = time;
+    // Keep the original phase, even after an early picture or a long stall.
+    deadline = target + (Math.floor(Math.max(0, elapsed) / interval) + 1) * interval;
+    return true;
+  };
 }
 
 export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error: Error) => void, frameIntervalMs: number) {

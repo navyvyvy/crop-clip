@@ -1,4 +1,4 @@
-import { test, expect, prepareVideo, PROFILE_SOURCE_PATH, decodeDownloads, interceptDownloads } from './fixtures.mjs';
+import { test, expect, prepareVideo, makeContinuitySource, playContinuitySource, PROFILE_SOURCE_PATH, decodeDownloads, interceptDownloads } from './fixtures.mjs';
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
@@ -9,7 +9,7 @@ async function observeOpeningInputs(worker, url, holdLookup = false, scenario = 
       const frames = [], tracks = [];
       const sample = { prepared: 0, starts: 0, nativeStarts: 0, lookups: 0, audioSent: false, joined: 0, events: [] };
       const player = document.querySelector('video');
-      if (scenario === 'fixed-delay') {
+      if (scenario === 'fixed-delay' || scenario === 'restart') {
         // The extension only queries the output clock. Keep MSE, capture and audio packets real.
         window.AudioContext = class {
           state = 'running';
@@ -112,7 +112,14 @@ async function observeOpeningInputs(worker, url, holdLookup = false, scenario = 
         return post.call(this, message, ...args);
       };
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      let holdHandoff = scenario === 'restart';
+      if (holdHandoff) document.addEventListener('release-handoff', () => { holdHandoff = false; }, { once: true });
       chrome.runtime.sendMessage = (message, ...args) => {
+        if (holdHandoff && ['RECORDING_STOPPING', 'FINALIZE_RECORDING'].includes(message.type)) {
+          if (message.type === 'RECORDING_STOPPING') sample.heldStop = true;
+          document.addEventListener('release-handoff', () => send(message, ...args), { once: true });
+          return;
+        }
         if (message.type === 'START_FULL_RECORDING' || message.type === 'START_RECORDING') {
           sample.atRequest = { ...live(), type: message.type, first: frames.find(frame => frame.codedWidth)?.timestamp,
             position: sample.position, prepared: sample.prepared };
@@ -193,7 +200,7 @@ test('live audio history follows playback with original capture both off and on'
   await enable(true);
   await idle({ audio: 1, track, originalEnabled: true });
   await page.keyboard.press('e');
-  await expect.poll(read).toMatchObject({ lookup: { audio: 1, track, prepared: 0 }, prepared: 1, audioSent: true, audio: 1 });
+  await expect.poll(read).toMatchObject({ lookup: { audio: 1, track, prepared: 0 }, prepared: 1, audioSent: true, audio: 2 });
   await page.keyboard.press('c');
   await expect.poll(async () => (await read()).track).toBeGreaterThan(track);
   await expect.poll(read).toMatchObject({ audio: 1, pictures: 0, prepared: 1 });
@@ -201,6 +208,38 @@ test('live audio history follows playback with original capture both off and on'
   await expect.poll(read).toMatchObject({ audio: 1, originalEnabled: false });
   await video.evaluate(player => player.remove());
   await expect.poll(read).toMatchObject({ audio: 0, pictures: 0 });
+});
+
+test('immediate live restart joins leading audio without releasing the next track', async ({ extension }) => {
+  const { page, worker } = extension;
+  const { read, video } = await prepareLiveInputs(extension, { width: 640, height: 480, scenario: 'restart' });
+  const state = () => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState);
+  await worker.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, autoFocusResult: false } });
+  });
+  await page.keyboard.press('e');
+  await expect.poll(read).toMatchObject({ starts: 1, joined: 1, audio: 2 });
+  const first = await state();
+  const position = await video.evaluate(v => v.currentTime);
+  await expect.poll(() => video.evaluate(v => v.currentTime)).toBeGreaterThan(position + 0.65);
+  const result = extension.context.waitForEvent('page');
+  // The old recording is still handing off when the new input is sampled.
+  await page.keyboard.press('e');
+  await page.keyboard.press('e');
+  await page.evaluate(() => document.dispatchEvent(new Event('release-handoff')));
+  await expect.poll(read).toMatchObject({ heldStop: true, starts: 2, joined: 2, nativeStarts: 0, audio: 2 });
+  const second = await state();
+  expect(second.startedAt).toBeGreaterThan(first.startedAt);
+  expect(second.recordingId).not.toBe(first.recordingId);
+  const saved = await result;
+  await expect(saved.locator('#result-loading')).toBeHidden({ timeout: 30000 });
+  expect(new URL(saved.url()).searchParams.get('id')).toBe(first.recordingId);
+  expect(await state()).toEqual(second);
+  await page.keyboard.press('c');
+  await expect.poll(read).toMatchObject({ audio: 1, pictures: 0, joined: 2 });
+  await video.evaluate(v => v.remove());
+  await expect.poll(read).toMatchObject({ audio: 0 });
 });
 
 for (const [label, regions] of [['full, original off', 0], ['one region', 1], ['two regions', 2]]) {
@@ -213,13 +252,13 @@ for (const [label, regions] of [['full, original off', 0], ['one region', 1], ['
     await page.keyboard.press(regions ? 'r' : 'e');
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('recordingState')).recordingState?.startedAt ?? 0)).toBeGreaterThan(0);
-    await expect.poll(read).toMatchObject({ prepared: 1, starts: 1, audioSent: true, nextFrames: expect.any(Number) });
+    await expect.poll(read).toMatchObject({ prepared: 1, starts: 1, audio: 2, audioSent: true, nextFrames: expect.any(Number) });
     const sample = await read();
     const size = regions ? [960 * regions, 540] : [1920, 1080];
     expect(sample).toMatchObject({
       atRequest: { type: regions ? 'START_RECORDING' : 'START_FULL_RECORDING', audio: 1, track: standby.track, pictures: 1, prepared: 0 },
       prepared: 1, starts: 1, nativeStarts: 0, lookups: 0, output: ['webm', ...size], firstSize: size,
-      audio: 1, track: standby.track, firstAudio: { aligned: true }, joined: 1,
+      audio: 2, track: standby.track, firstAudio: { aligned: true }, joined: 1,
     });
     // A larger observed delay can supersede the 50ms clock, up to the 80ms limit.
     expect(sample.delayUs).toBeGreaterThanOrEqual(50_000);
@@ -420,8 +459,14 @@ for (const { name, rewind = false, replace = false } of [
   await expect(page.locator('#crop-clip-seek-feedback')).toHaveText('원본 저장 중');
   if (!rewind) await expect(page.locator('html')).toHaveAttribute('data-screen-recorder-starts', '0');
   if (readOpening) {
-    await expect.poll(readOpening).toMatchObject({ lookup: { audio: 1 }, lookups: 1, prepared: 0, pictures: 0, audio: 0 });
-    expect((await readOpening()).lookup.pictures).toBeGreaterThan(0);
+    // Only the next recording's standby may remain. Waiting for zero live
+    // tracks here would wait for the end of the finite MSE test buffer.
+    await expect.poll(readOpening).toMatchObject({
+      lookup: { audio: 1 }, lookups: 1, prepared: 0, starts: 0, audioSent: false, pictures: 0, audio: 1,
+    });
+    const sample = await readOpening();
+    expect(sample.lookup.pictures).toBeGreaterThan(0);
+    expect(sample.track).toBeGreaterThan(sample.lookup.track);
   }
   await expect.poll(async () => (await readState()).startedAt ?? 0).toBeGreaterThan(0);
   const { recordingId, startedAt } = await readState();
@@ -443,6 +488,7 @@ for (const { name, rewind = false, replace = false } of [
     expect(await readState()).toMatchObject({ recordingId, status: 'recording', startedAt });
   } else if (!rewind) {
     await video.evaluate(v => v.pause());
+    if (readOpening) await expect.poll(readOpening).toMatchObject({ audio: 0, pictures: 0, prepared: 0 });
     const timer = page.locator('#crop-clip-chzzk-record-time');
     const paused = await video.evaluate(v => v.currentTime) - originalStart;
     const expected = '00:' + String(Math.floor(paused)).padStart(2, '0');
@@ -811,26 +857,6 @@ for (const [format, label] of [['webm', 'WebM'], ['mp4', 'MP4']]) test(`${label}
   expect(audioMaxGap, 'the downloaded sound must stay continuous from start to end').toBeLessThan(0.08);
 });
 
-async function makeContinuitySource(context, worker, duration = 45, videoFilter = 'testsrc2=size=320x180:rate=30', bt709 = false) {
-  const generator = await context.newPage();
-  await generator.goto(`chrome-extension://${new URL(worker.url()).host}/result/result.html`);
-  try { return await generator.evaluate(async ({ duration, videoFilter, bt709 }) => {
-    const { loadFfmpeg, releaseFfmpeg } = await import('/result/ffmpeg.js');
-    const ffmpeg = await loadFfmpeg(() => {});
-    try {
-      const code = await ffmpeg.exec(['-f', 'lavfi', '-i', videoFilter,
-        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', String(duration),
-        '-c:v', 'libx264', '-preset', 'ultrafast', ...(bt709 ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
-        '-c:a', 'aac', '-movflags', '+faststart', 'source.mp4']);
-      if (code !== 0) throw new Error('Continuity fixture encoding failed');
-      const bytes = await ffmpeg.readFile('source.mp4');
-      let binary = '';
-      for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
-      return btoa(binary);
-    } finally { await releaseFfmpeg(); }
-  }, { duration, videoFilter, bt709 }); } finally { await generator.close(); }
-}
-
 function sampleColorBars(video) {
   const canvas = document.createElement('canvas');
   canvas.width = 160;
@@ -873,14 +899,7 @@ for (const [format, label, fallback = false, standard = false] of [
     const { settings } = await chrome.storage.local.get('settings');
     await chrome.storage.local.set({ settings: { ...settings, outputFormat, videoBitsPerSecond: fallback ? 8_000_000 : 16_000_000, enableOriginalStreamRecording: fallback } });
   }, { outputFormat: format, fallback });
-  await page.getByRole('button', { name: 'Native', exact: true }).click();
-  const video = page.locator('video');
-  await video.evaluate(async (element, encoded) => {
-    const bytes = Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0));
-    element.src = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
-    element.loop = true;
-    await element.play();
-  }, source);
+  const video = await playContinuitySource(page, source);
   if (standard) expect(await video.evaluate(element => element.videoWidth)).toBe(853);
   const expected = await video.evaluate(sampleColorBars);
   await page.keyboard.press('e');
@@ -1019,8 +1038,8 @@ for (const silent of [false, true]) test(silent
   expect(Math.abs(video.at(-1) - audio.at(-1).end)).toBeLessThan(0.15);
 });
 
-async function inspectContinuityDownload(result, bytes, format) {
-  return result.evaluate(async ({ base64, format }) => {
+async function inspectContinuityDownload(result, bytes, format, silent = false) {
+  return result.evaluate(async ({ base64, format, silent }) => {
     const { loadFfmpeg, releaseFfmpeg } = await import('/result/ffmpeg.js');
     const bytes = Uint8Array.from(atob(base64), byte => byte.charCodeAt(0));
     const ffmpeg = await loadFfmpeg(() => {});
@@ -1038,14 +1057,78 @@ async function inspectContinuityDownload(result, bytes, format) {
         const start = Number(frame[1]);
         audio.push({ start, end: start + Number(frame[3]) / Number(frame[2]) });
       });
-      const decodeResult = await ffmpeg.exec(['-v', 'info', '-xerror', '-copyts', '-i', filename, '-map', '0:v:0', '-map', '0:a:0',
-        '-af', 'ashowinfo',
+      const decodeResult = await ffmpeg.exec(['-v', 'info', '-xerror', '-copyts', '-i', filename, '-map', '0:v:0',
+        ...(silent ? [] : ['-map', '0:a:0', '-af', 'ashowinfo']),
         '-vf', 'showinfo,freezedetect=n=-60dB:d=0.18,metadata=mode=print:key=lavfi.freezedetect.freeze_start:file=freezes.txt',
         '-f', 'null', '-'], 45_000);
       const freezeReport = decodeResult === 0 ? await ffmpeg.readFile('freezes.txt', 'utf8') : '';
       return { video, audio, decodeResult, freezeReport };
     } finally { await releaseFfmpeg(); }
-  }, { base64: bytes.toString('base64'), format });
+  }, { base64: bytes.toString('base64'), format, silent });
+}
+
+async function readStoredClip(result, id) {
+  return result.evaluate(async id => {
+    const { getPartsByRecordingId, getRecording } = await import('/shared/idb.js');
+    const recordingId = id ?? new URLSearchParams(location.search).get('id');
+    const [recording, [part]] = await Promise.all([getRecording(recordingId), getPartsByRecordingId(recordingId)]);
+    const hash = await crypto.subtle.digest('SHA-256', await part.blob.arrayBuffer());
+    return {
+      startedAt: recording.createdAt, endedAt: recording.endedAt,
+      partCreatedAt: part.createdAt, mimeType: part.mimeType,
+      removed: part.removedVideoGapSeconds ?? 0, hash: Array.from(new Uint8Array(hash)),
+    };
+  }, id);
+}
+
+async function downloadClip(result, selector) {
+  const downloaded = result.waitForEvent('download', { timeout: 35_000 });
+  await result.locator(selector).click();
+  const download = await downloaded;
+  return { bytes: await fs.readFile(await download.path()), name: download.suggestedFilename() };
+}
+
+async function downloadRepairedCopy(result, format, readDownload = downloadClip) {
+  const offer = result.locator('#gap-repair-offer');
+  await expect(offer).toBeVisible();
+  await expect(result.locator('#gap-repair-notice')).toBeHidden();
+  const before = await readStoredClip(result);
+  expect(before.removed).toBe(0);
+  expect(before.endedAt).toBeGreaterThan(before.startedAt);
+  const { bytes, name } = await readDownload(result, '#download-repaired-button');
+  // The browser can deliver the file before runResultJob releases the page's
+  // shared FFmpeg worker. Wait for that release before decoding the copy.
+  await expect(result.locator('#download-repaired-button')).toBeEnabled();
+  expect(name).toContain('_보정');
+  expect(name.endsWith(`.${format}`)).toBe(true);
+  expect(Array.from(createHash('sha256').update(bytes).digest())).not.toEqual(before.hash);
+  expect(await readStoredClip(result), 'saving a shorter copy must not replace the recording').toEqual(before);
+  return bytes;
+}
+
+async function downloadOriginalWithSound(result, format, expectedHash) {
+  const original = await downloadClip(result, '#download-current-button');
+  expect(original.name.endsWith(`.${format}`)).toBe(true);
+  expect(original.name).not.toContain('_보정');
+  const saved = await readStoredClip(result);
+  expect(saved.removed).toBe(0);
+  const hash = Array.from(createHash('sha256').update(original.bytes).digest());
+  expect(hash).toEqual(saved.hash);
+  if (expectedHash) expect(hash).toEqual(expectedHash);
+  return original.bytes;
+}
+
+async function expectRepairNotice(result) {
+  const notice = result.locator('#gap-repair-notice');
+  await expect(notice).toBeVisible();
+  const movement = await notice.evaluate(element => {
+    const editor = document.querySelector('.trim-editor');
+    const top = editor.getBoundingClientRect().top;
+    element.hidden = true;
+    try { return editor.getBoundingClientRect().top - top; }
+    finally { element.hidden = false; }
+  });
+  expect(movement, 'showing the repair notice must not move the editor').toBeCloseTo(0, 0);
 }
 
 for (const [format, blockRenderer] of [['webm', false], ['webm', true], ['mp4', true]]) test(blockRenderer
@@ -1109,6 +1192,8 @@ for (const [format, blockRenderer] of [['webm', false], ['webm', true], ['mp4', 
   await page.keyboard.press('e');
   await expect.poll(() => worker.evaluate(async () =>
     (await chrome.storage.local.get('recordingState')).recordingState?.startedAt ?? 0), { timeout: 20_000 }).toBeGreaterThan(0);
+  const captureStart = await worker.evaluate(async () =>
+    (await chrome.storage.local.get('recordingState')).recordingState.startedAt);
   const playbackStart = await page.locator('video').evaluate(video => video.currentTime);
   await page.waitForTimeout(11_000);
   expect(await page.locator('video').evaluate(video => video.currentTime)).toBeGreaterThan(playbackStart + 10);
@@ -1119,15 +1204,20 @@ for (const [format, blockRenderer] of [['webm', false], ['webm', true], ['mp4', 
   await page.keyboard.press('e');
   const result = await opened;
   await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30_000 });
-  const downloaded = result.waitForEvent('download');
-  await result.locator('#download-current-button').click();
-  const download = await downloaded;
-  expect(download.suggestedFilename().endsWith(`.${format}`)).toBe(true);
-  const bytes = await fs.readFile(await download.path());
+  const original = await downloadOriginalWithSound(result, format);
+  const rawState = await readStoredClip(result);
+  expect(rawState.startedAt).toBe(captureStart);
+  expect(rawState.partCreatedAt).toBe(rawState.endedAt);
+  const bytes = blockRenderer ? await downloadRepairedCopy(result, format) : original;
   const { video, audio, decodeResult, freezeReport } = await inspectContinuityDownload(result, bytes, format);
   let removedSeconds = 0;
   if (blockRenderer) {
-    const saved = await result.evaluate(async () => {
+    const raw = await inspectContinuityDownload(result, original, format);
+    expect(raw.decodeResult).toBe(0);
+    expect(raw.audio.length).toBeGreaterThan(0);
+    expect(Math.max(...raw.audio.slice(1).map((frame, index) => frame.start - raw.audio[index].end)),
+      'the original sound must continue during the picture stall').toBeLessThan(0.08);
+    const saved = await result.evaluate(async repaired => {
       const { getPartsByRecordingId } = await import('/shared/idb.js');
       const [part] = await getPartsByRecordingId(new URLSearchParams(location.search).get('id'));
       const { loadFfmpeg, releaseFfmpeg } = await import('/result/ffmpeg.js');
@@ -1146,37 +1236,23 @@ for (const [format, blockRenderer] of [['webm', false], ['webm', true], ['mp4', 
           const span = (Number(rows.at(-1)[2]) - Number(rows[0][2])) * Number(timeBaseNumerator) / Number(timeBaseDenominator);
           return { span, hashes: rows.map(row => row.at(-1).trim()) };
         };
-        const originalVideo = await inspectFrames(part.originalBlob, `raw.${part.extension}`);
-        const repairedVideo = await inspectFrames(part.blob, `repaired.${part.extension}`);
-        return { originalSize: part.originalBlob?.size,
-          originalHash: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await part.originalBlob.arrayBuffer()))),
-          removed: part.removedVideoGapSeconds, size: part.blob.size,
-          frames: originalVideo.hashes.length, repairedFrames: repairedVideo.hashes.length, removedFromTimeline: originalVideo.span - repairedVideo.span,
+        const originalVideo = await inspectFrames(part.blob, `raw.${part.extension}`);
+        const copy = new Blob([Uint8Array.from(atob(repaired), byte => byte.charCodeAt(0))]);
+        const repairedVideo = await inspectFrames(copy, `repaired.${part.extension}`);
+        return {
+          frames: originalVideo.hashes.length, repairedFrames: repairedVideo.hashes.length,
+          removedFromTimeline: originalVideo.span - repairedVideo.span,
           sameVideo: originalVideo.hashes.length === repairedVideo.hashes.length
-            && originalVideo.hashes.every((hash, index) => hash === repairedVideo.hashes[index]) };
+            && originalVideo.hashes.every((hash, index) => hash === repairedVideo.hashes[index]),
+        };
       } finally { await releaseFfmpeg(); }
-    });
-    expect(saved.originalSize).toBeGreaterThan(0);
-    const notice = result.locator('#gap-repair-notice');
-    await expect(notice).toBeVisible();
-    const movement = await notice.evaluate(element => {
-      const editor = document.querySelector('.trim-editor');
-      const top = editor.getBoundingClientRect().top;
-      element.hidden = true;
-      try { return editor.getBoundingClientRect().top - top; }
-      finally { element.hidden = false; }
-    });
-    expect(movement, 'showing the repair notice must not move the editor').toBeCloseTo(0, 0);
-    const backup = result.waitForEvent('download');
-    await result.locator('#download-before-repair-button').click();
-    const raw = await fs.readFile(await (await backup).path());
-    expect(Array.from(createHash('sha256').update(raw).digest())).toEqual(saved.originalHash);
-    expect(saved.removed).toBeGreaterThan(0.7);
-    expect(Math.abs(saved.removed - saved.removedFromTimeline)).toBeLessThan(0.08);
-    removedSeconds = saved.removed;
-    expect(saved.size).toBe(bytes.length);
+    }, bytes.toString('base64'));
+    removedSeconds = saved.removedFromTimeline;
+    expect(removedSeconds).toBeGreaterThan(0.7);
+    const audioRemoved = raw.audio.at(-1).end - audio.at(-1).end;
+    expect(Math.abs(audioRemoved - removedSeconds)).toBeLessThan(0.08);
     expect(saved.frames).toBeGreaterThan(200);
-    expect(saved.sameVideo, `automatic repair must preserve decoded frames (${saved.frames} → ${saved.repairedFrames})`).toBe(true);
+    expect(saved.sameVideo, `repair must preserve decoded frames (${saved.frames} → ${saved.repairedFrames})`).toBe(true);
     expect(Math.abs(video.at(-1) - audio.at(-1).end)).toBeLessThan(0.15);
   }
   const gaps = video.slice(1).map((time, index) => ({ at: video[index] - video[0], gap: time - video[index] }));
@@ -1439,7 +1515,7 @@ test('a recording with audio before its first video frame opens on video', async
   const result = await context.newPage();
   const base = `chrome-extension://${new URL(worker.url()).host}/result/result.html`;
   await result.goto(base);
-  const id = await result.evaluate(async () => {
+  const { id, hash } = await result.evaluate(async () => {
     const { loadFfmpeg, readFfmpegBlob, releaseFfmpeg } = await import('/result/ffmpeg.js');
     const { putRecording, putPart } = await import('/shared/idb.js');
     const ffmpeg = await loadFfmpeg(() => {});
@@ -1456,16 +1532,13 @@ test('a recording with audio before its first video frame opens on video', async
       await putRecording({ id, createdAt, endedAt: createdAt + 2133, actualExtension: 'mp4', totalSize: blob.size });
       await putPart({ id: `${id}:part:001`, recordingId: id, index: 1, filename, extension: 'mp4',
         mimeType: blob.type, size: blob.size, blob, createdAt, inspectStartup: true });
-      return id;
+      return { id, hash: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) };
     } finally { await releaseFfmpeg(); }
   });
   await result.goto(`${base}?id=${id}`);
   await expect(result.locator('#result-loading')).toBeHidden({ timeout: 30000 });
-  await expect(result.locator('#split-status')).toHaveText('녹화 파일의 끊긴 구간을 정리했습니다.');
-  const download = result.waitForEvent('download');
-  await result.locator('#download-current-button').click();
-  const output = await fs.readFile(await (await download).path());
-  const start = await result.evaluate(async base64 => {
+  const original = await downloadOriginalWithSound(result, 'mp4', hash);
+  const readStarts = bytes => result.evaluate(async base64 => {
     const { loadFfmpeg, releaseFfmpeg } = await import('/result/ffmpeg.js');
     const ffmpeg = await loadFfmpeg(() => {});
     try {
@@ -1474,11 +1547,18 @@ test('a recording with audio before its first video frame opens on video', async
       const { streams } = JSON.parse(await ffmpeg.readFile('streams.json', 'utf8'));
       return Object.fromEntries(streams.map(stream => [stream.codec_type, Number(stream.start_time)]));
     } finally { await releaseFfmpeg(); }
-  }, output.toString('base64'));
+  }, bytes.toString('base64'));
+  const initial = await readStarts(original);
+  expect(initial.video - initial.audio, 'the default download must retain the leading audio').toBeGreaterThan(0.1);
+  const start = await readStarts(await downloadRepairedCopy(result, 'mp4'));
   expect(Math.abs(start.video - start.audio)).toBeLessThan(0.04);
 });
 
-for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', 'early'], ['webm', 'continuous'], ['webm', 'short-video']]) test({
+for (const [format, scenario] of [
+  ['webm', 'early'], ['webm', 'late'], ['mp4', 'early'], ['webm', 'continuous'], ['webm', 'short-video'],
+  ['webm', 'silent'], ['mp4', 'silent'],
+]) test({
+  silent: `${format === 'webm' ? 'WebM' : 'MP4'} automatically repairs a silent recording and keeps its original`,
   early: `${format === 'webm' ? 'WebM' : 'MP4'} repairs opening gaps without cutting its first frame`,
   late: 'WebM repairs a gap after half a second without changing its start time',
   continuous: 'WebM download preserves a continuous opening despite a capture stall marker',
@@ -1488,7 +1568,7 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
   const result = await context.newPage();
   const base = `chrome-extension://${new URL(worker.url()).host}/result/result.html`;
   await result.goto(base);
-  const id = await result.evaluate(async ({ format, scenario }) => {
+  const { id, hash } = await result.evaluate(async ({ format, scenario }) => {
     const { loadFfmpeg, readFfmpegBlob, releaseFfmpeg } = await import('/result/ffmpeg.js');
     const { putRecording, putPart } = await import('/shared/idb.js');
     const ffmpeg = await loadFfmpeg(() => {});
@@ -1500,7 +1580,7 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
       : 'not(between(n,1,2)+eq(n,4))';
     let blob;
     try {
-      const withAudio = !continuous;
+      const withAudio = !continuous && scenario !== 'silent';
       const code = await ffmpeg.exec([
         '-f', 'lavfi', '-i', `color=red:size=160x90:rate=30:duration=${openingDuration}`,
         '-f', 'lavfi', '-i', `testsrc2=size=160x90:rate=30:duration=${shortVideo ? 0.4 : 1.3}`,
@@ -1518,7 +1598,7 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
       mimeType: format === 'mp4' ? 'video/mp4;codecs="avc1,mp4a.40.2"' : blob.type,
       size: blob.size, blob, createdAt, videoBitsPerSecond: 8_500_000, inspectStartup: shortVideo ? undefined : true,
       startupTrimSeconds: continuous || shortVideo ? 1.4 : undefined, seekMetadataVersion: 1 });
-    return id;
+    return { id, hash: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) };
   }, { format, scenario });
   if (scenario !== 'continuous') {
     await context.addInitScript(() => {
@@ -1549,21 +1629,32 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
     expect((await download).suggestedFilename()).toMatch(/_3s\.webm$/);
     return;
   }
-  {
-    expect(await result.evaluate(() => window.testStartupVideoCodec)).toBe('copy');
-    const { unchangedStart, removedGapSeconds, mimeType } = await result.evaluate(async id => {
-      const { getPartsByRecordingId, getRecording } = await import('/shared/idb.js');
-      const [recording, [part]] = await Promise.all([getRecording(id), getPartsByRecordingId(id)]);
-      return { unchangedStart: recording.createdAt === part.createdAt, removedGapSeconds: part.removedVideoGapSeconds, mimeType: part.mimeType };
-    }, id);
-    if (format === 'mp4') expect(mimeType).toBe('video/mp4;codecs="avc1,mp4a.40.2"');
-    expect(unchangedStart).toBe(true);
-    expect(removedGapSeconds).toBeGreaterThan(0.05);
-    expect(removedGapSeconds).toBeLessThan(0.15);
+  let bytes;
+  let originalVideo;
+  if (scenario === 'silent') {
+    await expect(result.locator('#gap-repair-offer')).toBeHidden();
+    await expect(result.locator('#split-status')).toHaveText('녹화 파일의 끊긴 구간을 정리했습니다.');
+    await expectRepairNotice(result);
+    const backup = await downloadClip(result, '#download-before-repair-button');
+    expect(Array.from(createHash('sha256').update(backup.bytes).digest())).toEqual(hash);
+    const saved = await readStoredClip(result);
+    expect(saved.startedAt).toBe(saved.partCreatedAt);
+    expect(saved.removed).toBeGreaterThan(0.05);
+    expect(saved.removed).toBeLessThan(0.15);
+    bytes = (await downloadClip(result, '#download-current-button')).bytes;
+    expect(Array.from(createHash('sha256').update(bytes).digest())).toEqual(saved.hash);
+    expect(saved.hash).not.toEqual(hash);
+  } else {
+    const original = await downloadOriginalWithSound(result, format, hash);
+    expect(await result.evaluate(() => window.testStartupVideoCodec)).toBeUndefined();
+    const raw = await inspectContinuityDownload(result, original, format);
+    expect(raw.decodeResult).toBe(0);
+    expect(raw.audio.length).toBeGreaterThan(0);
+    originalVideo = raw.video;
+    bytes = await downloadRepairedCopy(result, format);
+    if (format === 'mp4') expect((await readStoredClip(result)).mimeType).toBe('video/mp4;codecs="avc1,mp4a.40.2"');
   }
-  const downloaded = result.waitForEvent('download');
-  await result.locator('#download-current-button').click();
-  const bytes = await fs.readFile(await (await downloaded).path());
+  expect(await result.evaluate(() => window.testStartupVideoCodec)).toBe('copy');
   const frames = await result.evaluate(async ({ data, format }) => {
     const video = document.createElement('video');
     const blob = new Blob([Uint8Array.from(atob(data), byte => byte.charCodeAt(0))], { type: `video/${format}` });
@@ -1614,25 +1705,47 @@ for (const [format, scenario] of [['webm', 'early'], ['webm', 'late'], ['mp4', '
   expect(frames.duration).toBeGreaterThan(0.9);
   expect(frames.openingRedShare, 'retain the original first frame').toBeGreaterThan(0.9);
   expect(frames.duration).toBeCloseTo(scenario === 'late' ? 1.9 : 1.393, 1);
-  const { video, audio, decodeResult } = await inspectContinuityDownload(result, bytes, format);
+  const { video, audio, decodeResult } = await inspectContinuityDownload(result, bytes, format, scenario === 'silent');
   expect(decodeResult).toBe(0);
   expect(Math.max(...video.slice(1).map((time, index) => time - video[index]))).toBeLessThan(0.09);
+  if (scenario === 'silent') return;
+  const removed = (originalVideo.at(-1) - originalVideo[0]) - (video.at(-1) - video[0]);
+  expect(removed).toBeGreaterThan(0.05);
+  expect(removed).toBeLessThan(0.15);
   expect(Math.abs(video[0] - audio[0].start)).toBeLessThan(0.08);
   expect(Math.abs(video.at(-1) - audio.at(-1).end)).toBeLessThan(0.1);
 });
 
-async function verifyStartupDownload(page, bytes, format, capture) {
-  const saved = await page.evaluate(async recordingId => {
-    const { getPartsByRecordingId, getRecording } = await import('/shared/idb.js');
-    const [recording, [part]] = await Promise.all([getRecording(recordingId), getPartsByRecordingId(recordingId)]);
-    const hash = await crypto.subtle.digest('SHA-256', await part.blob.arrayBuffer());
-    return { startedAt: recording.createdAt, removedGapSeconds: part.removedVideoGapSeconds, hash: Array.from(new Uint8Array(hash)) };
-  }, capture.recordingId);
+async function verifyStartupDownload(page, bytes, format, capture, worker) {
+  const saved = await readStoredClip(page, capture.recordingId);
   expect(saved.startedAt, 'the download must keep the start of the recording').toBe(capture.startedAt);
-  expect(saved.removedGapSeconds).toBeGreaterThan(0.15);
+  expect(saved.partCreatedAt).toBe(saved.endedAt);
+  expect(saved.removed).toBe(0);
   expect(createHash('sha256').update(bytes).digest()).toEqual(Buffer.from(saved.hash));
-  const { video, decodeResult } = await inspectContinuityDownload(page, bytes, format);
+  const original = await inspectContinuityDownload(page, bytes, format);
+  expect(original.decodeResult).toBe(0);
+  expect(original.audio.length).toBeGreaterThan(0);
+  expect(Math.max(...original.audio.slice(1).map((frame, index) => frame.start - original.audio[index].end)),
+    'the unedited download must keep the sound across the opening stall').toBeLessThan(0.08);
+
+  // Browser.setDownloadBehavior routes the automatic case to a directory outside Playwright's download store.
+  if (worker) await page.goto(`chrome-extension://${new URL(worker.url()).host}/result/result.html?id=${capture.recordingId}`);
+  await expect(page.locator('#result-loading')).toBeHidden({ timeout: 35_000 });
+  const readFromDirectory = async (result, selector) => {
+    const previous = await worker.evaluate(async () => (await chrome.downloads.search({})).map(item => item.id));
+    const downloaded = result.waitForEvent('download', { timeout: 35_000 });
+    await result.locator(selector).click();
+    const name = (await downloaded).suggestedFilename();
+    const find = () => worker.evaluate(async ids =>
+      (await chrome.downloads.search({ state: 'complete' })).find(item => !ids.includes(item.id)), previous);
+    await expect.poll(find, { timeout: 35_000 }).toBeTruthy();
+    return { name, bytes: await fs.readFile((await find()).filename) };
+  };
+  const repaired = await downloadRepairedCopy(page, format, worker ? readFromDirectory : undefined);
+  const { video, audio, decodeResult } = await inspectContinuityDownload(page, repaired, format);
   expect(decodeResult, 'the download must decode through the end').toBe(0);
+  const span = (video, audio) => video.at(-1) - Math.min(video[0], audio[0].start);
+  expect(span(original.video, original.audio) - span(video, audio)).toBeGreaterThan(0.15);
   expect(video.at(-1) - video[0], 'the download must retain the playable part of the recording').toBeGreaterThan(2);
   const opening = video.filter(time => time - video[0] < 1);
   expect(opening.length).toBeGreaterThan(10);
@@ -1642,7 +1755,10 @@ async function verifyStartupDownload(page, bytes, format, capture) {
 for (const format of ['webm', 'mp4']) test(`full H.264 ${format} recordings preserve their start after an opening stall`, async ({ extension }, testInfo) => {
   test.setTimeout(120_000);
   const { worker, page, context } = extension;
-  await prepareVideo(page);
+  // Isolate the injected pause from source stalls and loop seeks. Sustained
+  // low frame rates deliberately do not qualify for gap repair.
+  const source = await makeContinuitySource(context, worker, 10, 'testsrc2=size=640x360:rate=30');
+  await playContinuitySource(page, source);
   const supported = format === 'webm' ? ['video/webm;codecs=avc1']
     : ['video/mp4;codecs="avc1.42E01E,mp4a.40.2"', 'video/mp4;codecs="avc1,mp4a.40.2"', 'video/mp4;codecs="avc1,opus"'];
   expect(await page.evaluate(types => types.some(type => MediaRecorder.isTypeSupported(type)), supported),
@@ -1683,11 +1799,11 @@ for (const format of ['webm', 'mp4']) test(`full H.264 ${format} recordings pres
     };
   });
   const cases = [
-    { duration: 5000, status: /끊긴 구간을 정리/ },
+    { duration: 5000, repair: true },
     { duration: 450, original: true },
   ];
   cases.push({ duration: 5000, automatic: true, original: true });
-  for (const { duration, status, automatic, original = false } of cases) {
+  for (const { duration, repair, automatic, original = false } of cases) {
     await worker.evaluate(async enableOriginalStreamRecording => {
       const { settings } = await chrome.storage.local.get('settings');
       await chrome.storage.local.set({ settings: { ...settings, enableOriginalStreamRecording } });
@@ -1712,7 +1828,7 @@ for (const format of ['webm', 'mp4']) test(`full H.264 ${format} recordings pres
       });
     }
     await page.bringToFront();
-    // Keep the injected opening stall away from the fixture's three-second loop seek.
+    // Keep each capture within one playback cycle.
     await page.evaluate(async () => {
       const video = document.querySelector('video');
       if (video.currentTime < 0.05) return;
@@ -1731,7 +1847,7 @@ for (const format of ['webm', 'mp4']) test(`full H.264 ${format} recordings pres
     }
     await page.waitForTimeout(duration);
     await expect(button).toHaveAttribute('data-recording', '');
-    const capture = automatic || status ? await worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState) : undefined;
+    const capture = automatic || repair ? await worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState) : undefined;
     const opened = automatic ? undefined : context.waitForEvent('page');
     await page.keyboard.press('e');
     const result = await opened;
@@ -1746,21 +1862,21 @@ for (const format of ['webm', 'mp4']) test(`full H.264 ${format} recordings pres
       const inspection = await context.newPage();
       try {
         await inspection.goto(`chrome-extension://${new URL(worker.url()).host}/popup/popup.html`);
-        await verifyStartupDownload(inspection, bytes, format, capture);
+        await verifyStartupDownload(inspection, bytes, format, capture, worker);
       } finally {
         await inspection.close();
       }
       await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState.status)).toBe('idle');
       continue;
     }
-    if (status) await expect(result.locator('#split-status')).toHaveText(status, { timeout: 35000 });
+    if (repair) await expect(result.locator('#gap-repair-offer')).toBeVisible({ timeout: 35000 });
     if (original) await expect(result.locator('#format-chip')).toContainText('화면 녹화');
     else await expect(result.locator('#format-chip')).toContainText(format.toUpperCase());
     const video = result.locator('#preview-video');
     await expect.poll(() => video.evaluate(element => element.videoWidth)).toBeGreaterThan(0);
-    if (status) expect(await result.evaluate(() => window.startupInspections)).toBe(1);
+    if (repair) expect(await result.evaluate(() => window.startupInspections)).toBe(1);
     const saved = await video.evaluate(element => element.duration);
-    if (!status) {
+    if (!repair) {
       expect(saved).toBeGreaterThan(0.3);
       expect(saved).toBeLessThan(1.5);
     }
@@ -1768,7 +1884,7 @@ for (const format of ['webm', 'mp4']) test(`full H.264 ${format} recordings pres
     await result.locator('#download-current-button').click();
     const download = await downloadPromise;
     expect(download.suggestedFilename().endsWith(`_${Math.max(1, Math.round(saved))}s.${format}`)).toBe(true);
-    if (status) await verifyStartupDownload(result, await fs.readFile(await download.path()), format, capture);
+    if (repair) await verifyStartupDownload(result, await fs.readFile(await download.path()), format, capture);
     await result.close();
   }
 });

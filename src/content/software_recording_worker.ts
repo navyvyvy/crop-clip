@@ -3,13 +3,14 @@ import { AudioSample, AudioSampleSource, EncodedPacket, EncodedVideoPacketSource
 import { isRecordingGap } from "../shared/recording_time.js";
 import { isFullHdRecordingSize, STANDARD_RECORDING_FRAME_RATE } from "../shared/types.js";
 import { createRecordingTimeline, US_PER_SECOND } from "./recording_timeline.js";
+import type { SoftwareVideoCodec } from "./software_recording.js";
 
 let frameDurationUs = Math.round(US_PER_SECOND / STANDARD_RECORDING_FRAME_RATE);
 
 type Picture = { frame: VideoFrame; timestamp: number; direct: boolean };
 type CapturedPicture = Picture & { snapshot?: Promise<VideoFrame> };
 type SourceTracks = { video: ReadableStream<VideoFrame> | "frames" };
-type WorkerCommand = { type: "prepare"; width: number; height: number; format: "webm" | "mp4"; bitrate: number; frameRate: number; mimeType: string; hasAudio: boolean }
+type WorkerCommand = { type: "prepare"; width: number; height: number; format: "webm" | "mp4"; bitrate: number; frameRate: number; videoCodec: SoftwareVideoCodec; hasAudio: boolean }
   | { type: "start"; captureStartedAt: number; audioDelayUs?: number; tracks: SourceTracks }
   | ({ type: "frame"; detach: boolean } & Picture)
   | { type: "pause" }
@@ -127,11 +128,8 @@ async function warmVideoEncoder(config: VideoEncoderConfig, output: EncodedVideo
 async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Promise<void> {
   const { format, width, height, bitrate, hasAudio, frameRate } = command;
   frameDurationUs = Math.round(US_PER_SECOND / frameRate);
-  const hevc = command.mimeType.match(/(?:hvc1|hev1)\.[\w.]+/)?.[0];
-  // A bare HEVC name is valid for MediaRecorder but has no WebCodecs
-  // profile. Retry that same native MIME type instead of encoding AVC.
-  if (!hevc && /(?:hvc1|hev1)/.test(command.mimeType)) throw new Error("H.265 프로필을 확인할 수 없습니다.");
-  const codec = hevc ? "hevc" : command.mimeType.includes("vp9") ? "vp9" : command.mimeType.includes("vp8") ? "vp8" : "avc";
+  const { codec } = command.videoCodec;
+  const hevc = codec === "hevc" ? command.videoCodec.profile : undefined;
   const videoSource = new EncodedVideoPacketSource(codec);
   let audioCodec: "aac" | "opus" = "opus";
   if (format === "mp4" && hasAudio) {

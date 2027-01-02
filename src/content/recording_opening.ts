@@ -2,7 +2,7 @@ import type { PlaybackSource } from "../shared/messages.js";
 import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
 import { HIGH_RECORDING_FRAME_RATE, STANDARD_RECORDING_FRAME_RATE, type Settings } from "../shared/types.js";
 import { drawRecordingLayout, type DirectLayout } from "./crop_layout.js";
-import { createVideoFrameCapture, getNextRecordingFrameDeadline } from "./frame_capture.js";
+import { createRecordingFrameSampler, createVideoFrameCapture } from "./frame_capture.js";
 import { getVideoStream } from "./player_capture.js";
 import { keepPlaybackAudio, type PlaybackAudio } from "./recording_audio.js";
 import { stopRecordingStream } from "./recording_session.js";
@@ -15,7 +15,6 @@ type Standby = { video: HTMLVideoElement; src: string; source: MediaStream; play
 function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, layout: DirectLayout, full: boolean, highRate: boolean,
   onDetached: (video: HTMLVideoElement) => void, onClose: () => void, standby?: Standby) {
   const { videoWidth: width, videoHeight: height } = video;
-  let playbackRate = video.playbackRate;
   const interval = MILLISECONDS_PER_SECOND / (highRate ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE);
   const direct = full && width === layout.output.width && height === layout.output.height;
   const events = new AbortController();
@@ -26,7 +25,7 @@ function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, layout:
   let surface: OffscreenCanvas | undefined;
   let callback: number | undefined;
   let timeout: number | undefined;
-  let next: number | undefined;
+  const sampleFrame = createRecordingFrameSampler(interval, paint);
 
   function stopSampling() {
     events.abort();
@@ -58,14 +57,7 @@ function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, layout:
   const sample: VideoFrameRequestCallback = (_, { mediaTime }) => {
     if (!valid()) return close();
     try {
-      // A live player can briefly speed up to catch up with the broadcast.
-      if (video.playbackRate !== playbackRate) {
-        playbackRate = video.playbackRate;
-        next = undefined;
-      }
-      const time = mediaTime * MILLISECONDS_PER_SECOND / playbackRate;
-      const deadline = getNextRecordingFrameDeadline(time, next ?? time, interval);
-      if (deadline !== undefined && paint()) next = deadline;
+      sampleFrame(mediaTime, video.playbackRate);
       callback = video.requestVideoFrameCallback(sample);
     } catch {
       close();
@@ -121,7 +113,8 @@ export function createOpeningCapture(onDetached: (video: HTMLVideoElement) => vo
       || video.sinkId || video.paused || video.ended
       || video.muted || !video.volume || video.seeking || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
       || !canUseSoftwareRecording(video, settings)) return releaseStandby();
-    if (standby?.video === video && standby.src === video.currentSrc) return;
+    if (standby?.video === video && standby.src === video.currentSrc
+      && standby.source.getAudioTracks()[0]?.readyState === "live") return;
     releaseStandby();
     let source: MediaStream | null = null;
     try {

@@ -1,4 +1,4 @@
-import { test, expect, prepareVideo, interceptDownloads, decodeDownloads, expectResultResourcesReleased } from './fixtures.mjs';
+import { test, expect, prepareVideo, makeContinuitySource, playContinuitySource, interceptDownloads, decodeDownloads, expectResultResourcesReleased } from './fixtures.mjs';
 import { chromium } from '@playwright/test';
 import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -330,6 +330,9 @@ test('screen recording is saved if the recorder stop event is lost', async ({ ex
 
 test('recording timers wait for capture and keep size visible after original fallback', async ({ extension }) => {
   const { context, worker, page } = extension;
+  // Both probes require continuous playback. A wall-clock canvas recording
+  // can have real stalls under load that correctly cancel the second probe.
+  const source = await makeContinuitySource(context, worker, 12, 'smptehdbars=size=1920x1080:rate=30');
   await context.addInitScript(() => {
     if (location.pathname !== '/result/result.html') return;
     const ready = new Promise(resolve => { window.resumeResultPreparation = resolve; });
@@ -339,8 +342,7 @@ test('recording timers wait for capture and keep size visible after original fal
       return post.call(this, message, ...args);
     };
   });
-  // Keep the delayed start and both original probes within one playback cycle.
-  await prepareVideo(page, 1920, 1080, 10_000);
+  await playContinuitySource(page, source);
   await page.evaluate(() => history.pushState({}, '', '/live/timing-fixture'));
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${new URL(worker.url()).host}/popup/popup.html`);
