@@ -1,8 +1,8 @@
-import { isFullHdRecordingSize, STANDARD_RECORDING_FRAME_RATE, type Settings } from "../shared/types.js";
+import { HIGH_RECORDING_FRAME_RATE, isFullHdRecordingSize, STANDARD_RECORDING_FRAME_RATE, type Settings } from "../shared/types.js";
 import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
-import { CANVAS_BUFFER_MS, US_PER_MS, US_PER_SECOND } from "./recording_timeline.js";
+import { CANVAS_BUFFER_MS, US_PER_MS } from "./recording_timeline.js";
 import { supportsDirectFrameCapture, type createVideoFrameCapture } from "./frame_capture.js";
-import { readPlayerAudio, type AudioHistory, type PlaybackAudio } from "./recording_audio.js";
+import { playbackDelayUs, readPlayerAudio, type AudioHistory, type PlaybackAudio } from "./recording_audio.js";
 
 declare const CROPCLIP_SOFTWARE_RECORDING_SOURCE: string;
 
@@ -94,6 +94,7 @@ function connectAudioInput(stream: ReadableStream<AudioData>, worker: Worker, li
     }
   }
   return {
+    get observedUs() { return history?.observedUs; },
     start(timestamp?: number, delay = 0) {
       pictureUs = timestamp;
       latencyUs = delay;
@@ -111,9 +112,19 @@ function connectAudioInput(stream: ReadableStream<AudioData>, worker: Worker, li
   };
 }
 
-export function canUseSoftwareRecording(video: HTMLVideoElement | null, settings: Settings): boolean {
-  if (!softwareRecordingEnabled || !("MediaStreamTrackProcessor" in globalThis) || !video
-    || settings.recordingCodec === "hevc" || settings.enable60fps) return false;
+export function isLivePlayer(video: HTMLVideoElement) {
+  return video.duration === Infinity && video.currentSrc.startsWith("blob:") && !video.mediaKeys;
+}
+
+export function canUseSoftwareRecording(video: HTMLVideoElement | null, settings: Settings, full = true): boolean {
+  if (!softwareRecordingEnabled || !("MediaStreamTrackProcessor" in globalThis) || !video) return false;
+  // Live audio belongs to the player. The original-stream preference, crop
+  // count, bitrate and file extension must not decide if we can retain it.
+  if (isLivePlayer(video)) {
+    return video.videoWidth > 0 && video.videoHeight > 0 && typeof VideoFrame !== "undefined"
+      && "MediaStreamTrackGenerator" in globalThis && typeof OffscreenCanvas !== "undefined";
+  }
+  if (!full || settings.recordingCodec === "hevc" || settings.enable60fps) return false;
   const webmFallback = settings.enableOriginalStreamRecording && settings.outputFormat === "webm";
   // A cold native encoder can discard the first pictures even at standard quality.
   // This small canvas fits the same opening buffer without direct decoder access.
@@ -134,7 +145,7 @@ export function bufferRecordingAudio(track: MediaStreamTrack, windowMs: number, 
 
 export type BufferedAudio = ReturnType<typeof bufferRecordingAudio>;
 
-export async function prepareSoftwareRecorder(stream: MediaStream, width: number, height: number, format: "webm" | "mp4", bitrate: number, cancel: AbortSignal, defaultOutput = true, frameCapture?: FrameCapture, bufferedAudio?: BufferedAudio): Promise<SoftwareRecorder | null> {
+export async function prepareSoftwareRecorder(stream: MediaStream, width: number, height: number, format: "webm" | "mp4", bitrate: number, cancel: AbortSignal, defaultOutput = true, frameCapture?: FrameCapture, bufferedAudio?: BufferedAudio, mimeType = "", highRate = false): Promise<SoftwareRecorder | null> {
   if (!softwareRecordingEnabled) return null;
   const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: ProcessorConstructor }).MediaStreamTrackProcessor;
   const [video] = stream.getVideoTracks();
@@ -163,7 +174,8 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
     const captureStartedAt = frameCapture?.firstPicture?.at ?? Date.now();
     input = frameCapture?.connectWorker(worker);
     const windowMs = input?.windowMs ?? CANVAS_BUFFER_MS;
-    const videoFrames = Math.ceil(windowMs * STANDARD_RECORDING_FRAME_RATE / MILLISECONDS_PER_SECOND);
+    const frameRate = highRate ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE;
+    const videoFrames = Math.ceil(windowMs * frameRate / MILLISECONDS_PER_SECOND);
     if (!input) videoStream = new Processor<VideoFrame>({ track: video, maxBufferSize: videoFrames }).readable;
     if (audio) {
       const { readable, limit, history } = bufferedAudio ?? bufferRecordingAudio(audio, windowMs);
@@ -177,7 +189,7 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
         else if (data.type === "error") reject(new Error(data.error));
       };
       worker.onerror = () => reject(new Error("녹화 인코더를 준비하지 못했습니다."));
-      worker.postMessage({ type: "prepare", width, height, format, bitrate, hasAudio: Boolean(audio) });
+      worker.postMessage({ type: "prepare", width, height, format, bitrate, frameRate, mimeType, hasAudio: Boolean(audio) });
       // captureStream delivers audio before the player presents its matching picture.
       // Sample the default device in parallel with setup, without routing player audio.
       if (audio && defaultOutput && typeof AudioContext !== "undefined" && "outputLatency" in AudioContext.prototype) {
@@ -187,13 +199,12 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
     if (cancel.aborted) return null;
     const latency = playbackClock?.state === "running" && playbackClock.outputLatency > 0
       ? playbackClock.outputLatency + playbackClock.baseLatency : 0;
-    // Keep the leading offset within the short opening queue, even for wireless sinks.
-    const audioDelayUs = Number.isFinite(latency) ? Math.round(Math.min(0.08, latency) * US_PER_SECOND) : 0;
     const prepared: SoftwareRecorder = {
       captureStartedAt: Math.max(captureStartedAt, Date.now() - windowMs),
       state: "inactive", mimeType: format === "mp4" ? "video/mp4" : "video/x-matroska",
       onstart: null, onstop: null, onerror: null, ondataavailable: null,
       start(firstFrameAt) {
+        const audioDelayUs = defaultOutput ? playbackDelayUs(latency, sound?.observedUs) : 0;
         const transfer: Transferable[] = [];
         if (videoStream) transfer.push(videoStream);
         worker.postMessage({ type: "start", captureStartedAt: firstFrameAt ?? prepared.captureStartedAt, audioDelayUs,

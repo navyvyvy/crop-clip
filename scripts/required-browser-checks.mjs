@@ -58,7 +58,11 @@ const requiredChecks = {
     "an earlier pending final write keeps downloads in capture order",
   ],
   "recording-startup.spec.mjs": [
-    "live audio history follows playback and stops when original capture is disabled",
+    "live audio history follows playback with original capture both off and on",
+    "live H.264 WebM keeps the requested picture and leading audio (full, original off)",
+    "live H.264 WebM keeps the requested picture and leading audio (one region)",
+    "live H.264 WebM keeps the requested picture and leading audio (two regions)",
+    "live MP4 region uses a canvas track when worker preparation fails",
     "full recording buffers the opening picture and audio before the original lookup (e)",
     "full recording buffers the opening picture and audio before the original lookup (button)",
     "WebM fallback pauses both tracks and both timers until playback resumes",

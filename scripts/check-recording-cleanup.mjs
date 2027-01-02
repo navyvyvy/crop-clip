@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { HEVC_MP4_MIME_TYPES, RECORDING_MIME_CANDIDATES, STARTUP_SHORT_STALL_WINDOW_SECONDS } from "../dist/shared/types.js";
 import { getRegionLimit } from "../dist/shared/normalize.js";
 import { getNextRecordingFrameDeadline } from "../dist/content/frame_capture.js";
+import { computeDirectLayout as layoutForCapture, drawRecordingLayout } from "../dist/content/crop_layout.js";
 
 if (!global.gc) {
   const result = spawnSync(process.execPath, ["--expose-gc", fileURLToPath(import.meta.url)], { stdio: "inherit" });
@@ -612,6 +613,7 @@ for (const outcome of ["success", "failure", "rejection"]) {
   const { attach, setState } = new Function("window", "sendRuntimeMessage", `
     const RECORDING_STATUS = { idle: 'idle', recording: 'recording' }, RECORDING_MODE = { full: 'full', region: 'region' };
     const MILLISECONDS_PER_SECOND = 1000, activeRegionIndex = 0;
+    const beginRecordingInput = () => undefined;
     let restartAfterStop;
     const isSaving = () => false;
     let currentRecordingState = { status: 'idle' }, recordingCommandInFlight = null, pendingRecordingTerminalCommand = null;
@@ -643,7 +645,7 @@ console.log("recording border timer cleanup checks passed");
 
 // Exercise the real startup scope: clearing session fields alone cannot detect
 // a pending Promise handler that still retains the drawing closure.
-const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRecordingFrameDeadline", "playerState", "mimeType", "nativeCapture", `
+const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRecordingFrameDeadline", "layoutForCapture", "drawRecordingLayout", "playerState", "mimeType", "nativeCapture", `
   let directSession = null, recordingEncoderCheck, savedFirstScreenRecording = false;
   let now = 0;
   const performance = { now: () => now };
@@ -668,9 +670,9 @@ const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRe
     refs.cropReads = (refs.cropReads ?? 0) + 1;
     return {};
   };
-  const computeDirectLayout = () => {
+  const computeDirectLayout = (_, evenOutput) => {
     const { videoWidth: width = 1920, videoHeight: height = 1080 } = playerState;
-    return { output: { width, height }, placements: [{ crop: { x: 0, y: 0, width, height }, dw: width, dh: height }] };
+    return layoutForCapture([{ x: 0, y: 0, width, height }], evenOutput);
   };
   const selectDirectMimeType = () => ({ mimeType: mimeType ?? 'video/webm', extension: mimeType?.startsWith('video/mp4') ? 'mp4' : 'webm' });
   const getVideoStream = () => new MediaStream(), handleDetachedPlayer = () => {};
@@ -705,7 +707,7 @@ const createStartup = new Function("recordingTime", "getRegionLimit", "getNextRe
     tick(time) { now = time; timers.get(1)(); },
     stop() { releaseDirectRecordingCapture(directSession); },
     finish() { directSession.resolveFinish(); } };
-`).bind(null, recordingTime, getRegionLimit, getNextRecordingFrameDeadline);
+`).bind(null, recordingTime, getRegionLimit, getNextRecordingFrameDeadline, layoutForCapture, drawRecordingLayout);
 for (const allowMutedRecording of [undefined, false, true]) {
   for (const playerState of [{ muted: false, volume: 1 }, { muted: true, volume: 1 }, { muted: false, volume: 0 }]) {
     const recording = createStartup(playerState);

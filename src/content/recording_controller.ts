@@ -5,7 +5,7 @@ import { createVideoFrameCapture, getNextRecordingFrameDeadline } from "./frame_
 import { canUseSoftwareRecording, prepareSoftwareRecorder, type BufferedAudio } from "./software_recording.js";
 import type { RecordingOpening } from "./recording_opening.js";
 import { openMatchingOriginalStream, type OriginalStreamProbe } from "./original_stream.js";
-import { computeDirectLayout, scaleLayout, type DirectCrop, type DirectCropPlacement } from "./crop_layout.js";
+import { computeDirectLayout, drawRecordingLayout, scaleLayout, type DirectCrop, type DirectCropPlacement } from "./crop_layout.js";
 import type { PlayerRecordingState } from "./player_state.js";
 import { getRegionLimit } from "../shared/normalize.js";
 import { MAX_ORIGINAL_STREAM_SECONDS, MILLISECONDS_PER_SECOND, SECONDS_PER_MINUTE } from "../shared/time_range.js";
@@ -206,6 +206,7 @@ export function createRecordingController({
                 : undefined,
               videoBitsPerSecond: firstScreenChunk ? session.settings.videoBitsPerSecond : undefined,
               inspectStartup: firstChunk ? session.inspectStartup : undefined,
+              preserveAudioStart: firstScreenChunk ? session.preserveAudioStart : undefined,
               repairVideoGaps: session.repairVideoGaps,
               originalStreamStart: firstChunk ? session.originalStreamStart : undefined,
               originalStreamFallback: firstChunk ? session.originalStreamFallback : undefined,
@@ -427,7 +428,7 @@ export function createRecordingController({
     };
   }
 
-  async function startDirectPart(session: DirectRecordingSession, useHevc = false, onStarted?: () => void, preferSoftware = false, bufferedAudio?: BufferedAudio): Promise<void> {
+  async function startDirectPart(session: DirectRecordingSession, useHevc = false, onStarted?: () => void, preferSoftware = false, bufferedAudio?: BufferedAudio, prepareNativeOutput?: () => void): Promise<void> {
     session.closingPart = false;
 
     const output = session.outputStream;
@@ -439,9 +440,10 @@ export function createRecordingController({
       return startDirectPart(session, false, onStarted);
     };
     const canvas = session.canvas;
-    const software = preferSoftware && session.mimeType.includes("avc1") && canvas
+    const software = preferSoftware && canvas
       ? await prepareSoftwareRecorder(output, canvas.width, canvas.height, session.extension,
-        session.settings.videoBitsPerSecond, session.checkpointAbort.signal, !session.video?.sinkId, session.frameCapture, bufferedAudio) : null;
+        session.settings.videoBitsPerSecond, session.checkpointAbort.signal, !session.video?.sinkId, session.frameCapture, bufferedAudio,
+        session.mimeType, session.settings.enable60fps) : null;
     if (!software && bufferedAudio) {
       session.frameCapture?.discardOpening();
       bufferedAudio.close();
@@ -458,9 +460,11 @@ export function createRecordingController({
       await checkDirectRecordingEncoder();
       if (session.cancelRequested) return;
       if (session.stopRequested) throw new Error("녹화 시작 전에 방송 영상이 바뀌었습니다.");
+      prepareNativeOutput?.();
       await startDirectPart(session, useHevc, onStarted);
     };
     try {
+      if (!software) prepareNativeOutput?.();
       const recorder = software ?? new MediaRecorder(output, {
         mimeType: session.mimeType,
         videoBitsPerSecond: session.settings.videoBitsPerSecond,
@@ -499,7 +503,8 @@ export function createRecordingController({
       };
 
       recorder.onerror = () => {
-        if ((software || useHevc) && !session.startedAt && !session.stopRequested && !session.cancelRequested) {
+        if ((software || useHevc) && !session.startedAt && !session.stopRequested && !session.cancelRequested
+          && !session.checkpointIndex && !session.recordedBytes && !session.pendingChunks.length) {
           void (software ? retryWithNativeRecorder() : retryWithDefaultCodec()).catch(error => failDirectRecordingSession(session, error));
         } else {
           failDirectRecordingSession(session, new Error("녹화 중 오류가 발생했습니다."));
@@ -785,7 +790,7 @@ export function createRecordingController({
   async function startScreenRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, pending: DirectRecordingSession, opening?: RecordingOpening): Promise<MessageResponse> {
     const originalProbe = pending.originalProbe ? new AbortController() : undefined;
     const sourceUsesHevc = command.settings.recordingCodec === "hevc" && playbackUsesHevc(video);
-    const preferSoftware = Boolean(command.fullPlayer) && canUseSoftwareRecording(video, command.settings);
+    const preferSoftware = canUseSoftwareRecording(video, command.settings, Boolean(command.fullPlayer));
     const mime = await prepareDirectRecordingEncoder(command.settings, sourceUsesHevc, preferSoftware);
     if (pending.cancelRequested) return { ok: false, error: "녹화 시작이 취소되었습니다." };
     if (sourceUsesHevc && !mime.hevc) {
@@ -800,14 +805,8 @@ export function createRecordingController({
       return { ok: false, error: "선택 영역이 영상 밖에 있습니다." };
     }
 
-    const layout = computeDirectLayout(crops);
+    const layout = computeDirectLayout(crops, preferSoftware);
     const output = layout.output;
-    // CHZZK reports 853×480. Fit the whole picture into the even width
-    // required by the worker's NV12 encoder, keeping both edges visible.
-    if (preferSoftware && output.width > 1 && output.width % 2 && layout.placements.length === 1) {
-      output.width--;
-      layout.placements[0].dw = output.width;
-    }
 
     const canvas = document.createElement("canvas");
     canvas.width = output.width;
@@ -815,18 +814,17 @@ export function createRecordingController({
 
     const frameRate = command.settings.enable60fps ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE;
     const frameInterval = MILLISECONDS_PER_SECOND / frameRate;
-    // Keep cropped MP4 on a canvas track for Chromium's fallback encoder.
-    const useFrameCapture = crops.length === 1 && (mime.extension !== RECORDING_FORMAT.mp4 || command.fullPlayer);
+    // The worker takes the composited picture directly, including a multi-region MP4.
+    const useFrameCapture = preferSoftware || (crops.length === 1 && (mime.extension !== RECORDING_FORMAT.mp4 || command.fullPlayer));
     const onFrameError = handleVideoFrameError.bind(null, command.recordingId);
-    const buffered = preferSoftware && useFrameCapture && mime.mimeType.includes("avc1")
-      ? opening?.take(video, output, onFrameError) : undefined;
-    const frameCapture = useFrameCapture
+    const buffered = preferSoftware ? opening?.take(video, layout, onFrameError) : undefined;
+    let frameCapture = useFrameCapture
       ? buffered?.frames ?? createVideoFrameCapture(video, onFrameError, frameInterval)
       : null;
-    const snapshotOnStart = Boolean(command.fullPlayer && frameCapture);
+    const snapshotOnStart = Boolean((command.fullPlayer || preferSoftware) && frameCapture);
     // A desynchronized canvas can be overwritten while a queued frame still
     // refers to it. Transfer ownership of each completed drawing instead.
-    const surface = preferSoftware && frameCapture && typeof OffscreenCanvas !== "undefined"
+    let surface = preferSoftware && frameCapture && typeof OffscreenCanvas !== "undefined"
       ? new OffscreenCanvas(output.width, output.height) : canvas;
     let context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
     const paintCanvas = (placements: DirectCropPlacement[]) => {
@@ -834,11 +832,7 @@ export function createRecordingController({
         ? surface.getContext("2d", { alpha: false })
         : surface.getContext("2d", { alpha: false, desynchronized: !preferSoftware });
       if (!context) throw new Error("녹화 화면을 준비하지 못했습니다.");
-      context.fillStyle = "#000";
-      context.fillRect(0, 0, output.width, output.height);
-      for (const placement of placements) {
-        context.drawImage(video, placement.crop.x, placement.crop.y, placement.crop.width, placement.crop.height, placement.dx, placement.dy, placement.dw, placement.dh);
-      }
+      drawRecordingLayout(context, video, placements);
       return surface;
     };
     const paintPlacements = (placements: DirectCropPlacement[], frameReported = true) => {
@@ -860,10 +854,13 @@ export function createRecordingController({
 
     const manualCanvasCapture = typeof CanvasCaptureMediaStreamTrack !== "undefined"
       && typeof CanvasCaptureMediaStreamTrack.prototype.requestFrame === "function";
-    const canvasStream = frameCapture?.stream ?? canvas.captureStream(manualCanvasCapture ? 0 : frameRate);
-    const canvasTrack = !frameCapture && manualCanvasCapture
-      ? canvasStream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack | undefined
-      : undefined;
+    let canvasTrack: CanvasCaptureMediaStreamTrack | undefined;
+    const captureCanvas = () => {
+      const stream = canvas.captureStream(manualCanvasCapture ? 0 : frameRate);
+      if (manualCanvasCapture) canvasTrack = stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack;
+      return stream;
+    };
+    const canvasStream = frameCapture?.stream ?? captureCanvas();
     const releaseOutput = () => {
       frameCapture?.close();
       stopRecordingStream(canvasStream);
@@ -896,6 +893,19 @@ export function createRecordingController({
       ...sourceStream.getAudioTracks(),
     ];
     const outputStream = new MediaStream(tracks);
+    // Native cropped MP4 cannot safely consume a generator in Chromium.
+    // Switch only the video track before MediaRecorder attaches, including
+    // retries after the worker accepted prepare but failed on its first frame.
+    const prepareNativeOutput = () => {
+      if (!frameCapture || command.fullPlayer) return;
+      for (const track of outputStream.getVideoTracks()) outputStream.removeTrack(track);
+      frameCapture.close();
+      frameCapture = null;
+      session.frameCapture = undefined;
+      surface = canvas;
+      context = null;
+      outputStream.addTrack(captureCanvas().getVideoTracks()[0]);
+    };
     let cropLayoutKey = getCropLayoutKey(crops);
     const layoutDependsOnlyOnVideoSize = sourceRegions.every(region => region.videoRelative);
     let layoutVideoWidth = video.videoWidth;
@@ -980,6 +990,7 @@ export function createRecordingController({
       outputStream,
       canvas,
       frameCapture: frameCapture ?? undefined,
+      preserveAudioStart: buffered?.sound.history ? true as const : undefined,
       stabilizeStartup,
       inspectStartup: stabilizeStartup && !savedFirstScreenRecording ? true as const : undefined,
       placements: layout.placements,
@@ -992,7 +1003,8 @@ export function createRecordingController({
         session.startOnFrame = undefined;
         session.collectingOpening = preferSoftware;
         if (stabilizeStartup) startupStartedAt = lastStartupFrameAt = performance.now();
-        return startDirectPart(session, mime.hevc, originalProbe ? () => tryOriginalRecording(command, video, session, originalProbe) : undefined, preferSoftware, buffered?.sound);
+        return startDirectPart(session, mime.hevc, originalProbe ? () => tryOriginalRecording(command, video, session, originalProbe) : undefined,
+          preferSoftware, buffered?.sound, preferSoftware ? prepareNativeOutput : undefined);
       };
       const useVideoCallbacks = typeof video.requestVideoFrameCallback === "function";
       const drawingStartedAt = performance.now();

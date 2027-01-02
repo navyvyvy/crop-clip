@@ -2,13 +2,34 @@ import { test, expect, prepareVideo, PROFILE_SOURCE_PATH, decodeDownloads, inter
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
-async function observeOpeningInputs(worker, url, holdLookup = false) {
-  const tabId = await worker.evaluate(async ({ url, holdLookup }) => {
+async function observeOpeningInputs(worker, url, holdLookup = false, scenario = null) {
+  const tabId = await worker.evaluate(async ({ url, holdLookup, scenario }) => {
     const [tab] = await chrome.tabs.query({ url });
-    await chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [holdLookup], func: hold => {
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'ISOLATED', args: [holdLookup, scenario], func: (hold, scenario) => {
       const frames = [], tracks = [];
-      const sample = { prepared: 0, audioSent: false, events: [] };
+      const sample = { prepared: 0, starts: 0, nativeStarts: 0, lookups: 0, audioSent: false, joined: 0, events: [] };
       const player = document.querySelector('video');
+      if (scenario === 'fixed-delay') {
+        // The extension only queries the output clock. Keep MSE, capture and audio packets real.
+        window.AudioContext = class {
+          state = 'running';
+          baseLatency = 0;
+          get outputLatency() { return 0.05; }
+          async close() { this.state = 'closed'; }
+        };
+      }
+      const canvasTracks = new Set(), nativeTracks = [];
+      if (scenario === 'failed-prepare') {
+        const capture = HTMLCanvasElement.prototype.captureStream;
+        HTMLCanvasElement.prototype.captureStream = function (...args) {
+          const stream = capture.apply(this, args);
+          for (const track of stream.getVideoTracks()) canvasTracks.add(track);
+          return stream;
+        };
+      }
+      chrome.storage.onChanged.addListener(({ settings }, area) => {
+        if (area === 'local' && settings) sample.originalEnabled = settings.newValue?.enableOriginalStreamRecording;
+      });
       const log = type => sample.events.push([type, Math.round(performance.now()), player.currentTime, player.readyState]);
       for (const type of ['ratechange', 'waiting', 'playing', 'seeking', 'resize', 'pause', 'emptied', 'ended']) {
         player.addEventListener(type, () => log(type));
@@ -16,6 +37,9 @@ async function observeOpeningInputs(worker, url, holdLookup = false) {
       const live = () => ({
         pictures: frames.filter(frame => frame.codedWidth > 0).length,
         audio: tracks.filter(track => track.readyState === 'live').length,
+        track: tracks.findIndex(track => track.readyState === 'live'),
+        inputs: sample.events.filter(([type]) => type === 'audio').length,
+        nativeLive: nativeTracks.filter(track => track.readyState === 'live').length,
       });
       globalThis.readOpeningInputs = () => ({ ...sample, ...live() });
       const Frame = VideoFrame, Processor = MediaStreamTrackProcessor;
@@ -36,31 +60,64 @@ async function observeOpeningInputs(worker, url, holdLookup = false) {
           }
         }
       };
+      const start = MediaRecorder.prototype.start;
+      MediaRecorder.prototype.start = function (...args) {
+        sample.nativeStarts++;
+        if (scenario === 'failed-prepare') {
+          const video = this.stream.getVideoTracks(), audio = this.stream.getAudioTracks();
+          nativeTracks.push(...video, ...audio);
+          sample.native = { video: video.length, audio: audio.length, canvas: canvasTracks.has(video[0]),
+            generator: video[0] instanceof MediaStreamTrackGenerator, mime: this.mimeType };
+          this.addEventListener('start', () => { sample.nativeStarted = true; }, { once: true });
+        }
+        return start.apply(this, args);
+      };
       const post = Worker.prototype.postMessage;
       Worker.prototype.postMessage = function (message, ...args) {
         if (message.type === 'prepare') {
           sample.prepared++;
+          sample.output = [message.format, message.width, message.height];
           log('prepare');
-          // Reproduce a cold encoder that misses the old one-second opening window.
-          if (hold === 'button') {
-            const delay = Math.max(0, sample.atRequest.first / 1000 + 1250 - performance.now());
+          if (scenario === 'failed-prepare') {
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
+              data: { type: 'error', error: 'Injected encoder preparation failure' },
+            })));
+            return;
+          }
+          // Exceed both of the old startup limits: 400ms for canvas conversion
+          // and one second for a player waiting on the original lookup.
+          const coldStartMs = hold === 'button' ? 1250 : scenario === 'fixed-delay' ? 700 : 0;
+          if (coldStartMs) {
+            const delay = Math.max(0, sample.atRequest.first / 1000 + coldStartMs - performance.now());
             setTimeout(() => post.call(this, message, ...args), delay);
             return;
           }
         }
         if (message.type === 'start') {
+          sample.starts++;
+          sample.delayUs = message.audioDelayUs;
           sample.startDelay = performance.now() - sample.atRequest.first / 1000;
           log('start');
         }
-        if (message.type === 'frame') sample.firstSent ??= message.frame.timestamp;
-        if (message.type === 'audio') sample.audioSent = true;
+        if (message.type === 'frame' && sample.firstSent === undefined) {
+          sample.firstSent = message.frame.timestamp;
+          sample.firstSize = [message.frame.displayWidth, message.frame.displayHeight];
+        }
+        if (message.type === 'audio') {
+          if (message.aligned) sample.joined++;
+          if (!sample.audioSent) sample.firstAudio = { aligned: message.aligned, frames: message.data.numberOfFrames };
+          else sample.nextFrames ??= message.data.numberOfFrames;
+          sample.audioSent = true;
+        }
         return post.call(this, message, ...args);
       };
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
       chrome.runtime.sendMessage = (message, ...args) => {
-        if (message.type === 'START_FULL_RECORDING') {
-          sample.atRequest = { ...live(), first: frames.find(frame => frame.codedWidth)?.timestamp };
+        if (message.type === 'START_FULL_RECORDING' || message.type === 'START_RECORDING') {
+          sample.atRequest = { ...live(), type: message.type, first: frames.find(frame => frame.codedWidth)?.timestamp,
+            position: sample.position, prepared: sample.prepared };
         }
+        if (message.type === 'READ_STREAM_OFFSET') sample.lookups++;
         if (message.type === 'READ_STREAM_OFFSET' && message.bufferedOnly) {
           // Count retained pictures, excluding closed decoder capability probes.
           sample.lookup = { ...live(), first: frames.find(frame => frame.codedWidth)?.timestamp, prepared: sample.prepared };
@@ -73,49 +130,129 @@ async function observeOpeningInputs(worker, url, holdLookup = false) {
       };
     } });
     return tab.id;
-  }, { url, holdLookup });
+  }, { url, holdLookup, scenario });
   return () => worker.evaluate(async id => {
     const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: id }, func: () => globalThis.readOpeningInputs() });
     return result;
   }, tabId);
 }
 
-test('live audio history follows playback and stops when original capture is disabled', async ({ extension }) => {
-  const { page, worker } = extension;
-  await prepareVideo(page, 640, 480, 7000, 'video/webm;codecs=vp8,opus', { live: true });
-  const video = page.locator('video');
-  await video.evaluate(player => {
-    history.pushState({}, '', '/live/audio-history');
-    player.muted = false;
-  });
-  await expect.poll(() => video.evaluate(player => player.duration === Infinity)).toBe(true);
-  const read = await observeOpeningInputs(worker, page.url(), 'e');
-  const enable = enabled => worker.evaluate(async enabled => {
+async function prepareLiveInputs({ page, worker }, {
+  width, height, regions = 0, original = false, format = 'webm', holdLookup = false, scenario,
+}) {
+  // Install in the content world before playback can create the first audio input.
+  const read = await observeOpeningInputs(worker, page.url(), holdLookup, scenario);
+  const enable = enabled => worker.evaluate(async ({ enabled, regions, format }) => {
     const { settings } = await chrome.storage.local.get('settings');
     await chrome.storage.local.set({ settings: { ...settings, enableOriginalStreamRecording: enabled,
-      outputFormat: 'webm', videoBitsPerSecond: 8_000_000 } });
-  }, enabled);
-  const idle = audio => expect.poll(read).toMatchObject({ audio, pictures: 0, prepared: 0, audioSent: false });
-  await idle(0);
+      outputFormat: format, recordingCodec: 'auto', enable60fps: false, videoBitsPerSecond: 8_000_000,
+      enableMultiRegion: regions > 1, multiRegionMaxCount: 2 } });
+  }, { enabled, regions, format });
+  await enable(original);
+  await page.evaluate(() => history.pushState({}, '', '/live/audio-history'));
+  await prepareVideo(page, width, height, 10000, 'video/webm;codecs=vp8,opus', { live: true });
+  const video = page.locator('video');
+  await expect.poll(() => video.evaluate(player => player.duration === Infinity && !player.paused && !player.muted)).toBe(true);
+  const idle = expected => expect.poll(read).toMatchObject({ pictures: 0, prepared: 0, audioSent: false, ...expected });
+  await idle({ audio: 1, originalEnabled: original });
+  if (regions) {
+    // Select the lower half in two adjacent pieces. One piece alone is 960×540 at 1080p.
+    await worker.evaluate(count => {
+      const regions = Array.from({ length: count }, (_, index) => ({
+        x: index * 400, y: 200, width: 400, height: 200,
+        videoRelative: { x: index * 0.5, y: 0.5, width: 0.5, height: 0.5 },
+      }));
+      return chrome.storage.local.set({ region: regions[0], regions });
+    }, regions);
+    await expect(page.locator('.crop-clip-border')).toHaveCount(regions);
+  }
+  // Allow initial MSE buffering to finish and fill the playback audio queue.
+  const since = await video.evaluate(player => player.currentTime);
+  await expect.poll(() => video.evaluate(player => player.currentTime)).toBeGreaterThan(since + 0.4);
+  await idle({ audio: 1 });
+  const { track, inputs } = await read();
+  return { video, read, idle, enable, standby: { audio: 1, track, inputs } };
+}
+
+test('live audio history follows playback with original capture both off and on', async ({ extension }) => {
+  const { page } = extension;
+  const { video, read, idle, enable, standby } = await prepareLiveInputs(extension, { width: 640, height: 480, holdLookup: 'e' });
   await enable(true);
-  await idle(1);
+  await idle({ ...standby, originalEnabled: true });
+  await enable(false);
+  await idle({ ...standby, originalEnabled: false });
   await video.evaluate(player => { player.muted = true; });
-  await idle(0);
+  await idle({ audio: 0 });
   await video.evaluate(player => { player.muted = false; });
-  await idle(1);
+  await idle({ audio: 1 });
   await video.evaluate(player => player.pause());
-  await idle(0);
+  await idle({ audio: 0 });
   await video.evaluate(player => player.play());
-  await idle(1);
-  await enable(false);
-  await idle(0);
+  await idle({ audio: 1 });
+  const { track } = await read();
   await enable(true);
-  await idle(1);
+  await idle({ audio: 1, track, originalEnabled: true });
   await page.keyboard.press('e');
-  await expect.poll(read).toMatchObject({ lookup: { audio: 1, prepared: 0 }, prepared: 1, audioSent: true, audio: 1 });
+  await expect.poll(read).toMatchObject({ lookup: { audio: 1, track, prepared: 0 }, prepared: 1, audioSent: true, audio: 1 });
   await page.keyboard.press('c');
+  await expect.poll(async () => (await read()).track).toBeGreaterThan(track);
+  await expect.poll(read).toMatchObject({ audio: 1, pictures: 0, prepared: 1 });
   await enable(false);
+  await expect.poll(read).toMatchObject({ audio: 1, originalEnabled: false });
+  await video.evaluate(player => player.remove());
   await expect.poll(read).toMatchObject({ audio: 0, pictures: 0 });
+});
+
+for (const [label, regions] of [['full, original off', 0], ['one region', 1], ['two regions', 2]]) {
+  test(`live H.264 WebM keeps the requested picture and leading audio (${label})`, async ({ extension }) => {
+    const { page, worker } = extension;
+    const { video, read, standby } = await prepareLiveInputs(extension, {
+      width: 1920, height: 1080, regions, original: regions > 0, scenario: 'fixed-delay',
+    });
+    const before = await video.evaluate(player => player.currentTime);
+    await page.keyboard.press(regions ? 'r' : 'e');
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('recordingState')).recordingState?.startedAt ?? 0)).toBeGreaterThan(0);
+    await expect.poll(read).toMatchObject({ prepared: 1, starts: 1, audioSent: true, nextFrames: expect.any(Number) });
+    const sample = await read();
+    const size = regions ? [960 * regions, 540] : [1920, 1080];
+    expect(sample).toMatchObject({
+      atRequest: { type: regions ? 'START_RECORDING' : 'START_FULL_RECORDING', audio: 1, track: standby.track, pictures: 1, prepared: 0 },
+      prepared: 1, starts: 1, nativeStarts: 0, lookups: 0, output: ['webm', ...size], firstSize: size,
+      audio: 1, track: standby.track, firstAudio: { aligned: true }, joined: 1,
+    });
+    // A larger observed delay can supersede the 50ms clock, up to the 80ms limit.
+    expect(sample.delayUs).toBeGreaterThanOrEqual(50_000);
+    expect(sample.delayUs).toBeLessThanOrEqual(80_000);
+    expect(sample.startDelay).toBeGreaterThan(650);
+    expect(sample.atRequest.position).toBeGreaterThanOrEqual(before);
+    expect(sample.atRequest.first).toBeGreaterThan(0);
+    expect(sample.firstSent).toBe(sample.atRequest.first);
+    expect(sample.firstAudio.frames).toBeGreaterThan(sample.nextFrames);
+    await page.keyboard.press('c');
+    await expect.poll(async () => (await read()).track).toBeGreaterThan(standby.track);
+    await expect.poll(read).toMatchObject({ audio: 1, pictures: 0, starts: 1, prepared: 1, nativeStarts: 0, lookups: 0, joined: 1 });
+  });
+}
+
+test('live MP4 region uses a canvas track when worker preparation fails', async ({ extension }) => {
+  const { page, worker } = extension;
+  const { read, standby } = await prepareLiveInputs(extension, {
+    width: 1920, height: 1080, regions: 1, original: false, format: 'mp4', scenario: 'failed-prepare',
+  });
+  const state = () => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState);
+  await page.keyboard.press('r');
+  await expect.poll(async () => (await state())?.startedAt ?? 0, { timeout: 20_000 }).toBeGreaterThan(0);
+  await expect.poll(read).toMatchObject({
+    atRequest: { type: 'START_RECORDING', audio: 1, track: standby.track, pictures: 1 },
+    prepared: 1, output: ['mp4', 960, 540], starts: 0, lookups: 0, nativeStarts: 1, nativeStarted: true,
+    native: { canvas: true, generator: false, video: 1, audio: 1, mime: expect.stringMatching(/^video\/mp4/) },
+    nativeLive: 2,
+  });
+  await page.keyboard.press('c');
+  await expect.poll(async () => (await state())?.status).toBe('idle');
+  await expect.poll(read).toMatchObject({ nativeLive: 0, audio: 1, pictures: 0, nativeStarts: 1, starts: 0, lookups: 0 });
+  expect((await read()).track).toBeGreaterThan(standby.track);
 });
 
 for (const input of ['e', 'button']) test(`full recording buffers the opening picture and audio before the original lookup (${input})`, async ({ extension }) => {
@@ -161,8 +298,7 @@ for (const { name, rewind = false, replace = false } of [
       const code = await ffmpeg.exec([
         '-f', 'lavfi', '-i', `${checkOpening ? 'smptehdbars=size=640x480' : 'testsrc2=size=320x180'}:rate=30:duration=${duration}`,
         '-f', 'lavfi', '-i', `sine=duration=${duration}`,
-        // Keep the ready fixture small enough for Playwright to deliver the
-        // whole 8-second fragment within the first fragment-read deadline.
+        // One complete 8-second fragment models a ready live segment.
         '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '128k', '-g', '240', '-sc_threshold', '0', '-c:a', 'aac',
         '-movflags', '+frag_keyframe+empty_moov+default_base_moof', 'source.mp4',
       ]);
@@ -215,10 +351,31 @@ for (const { name, rewind = false, replace = false } of [
     await video.play();
     await (await fetch(`${base}/live.m3u8?_HLS_msn=${rewind ? 2 : 1}`)).text();
   }, { source, base, rewind });
-  await worker.evaluate(async () => {
+  await worker.evaluate(async ({ base, checkOpening }) => {
     const { settings } = await chrome.storage.local.get('settings');
     await chrome.storage.local.set({ settings: { ...settings, enableOriginalStreamRecording: true, outputFormat: 'webm' } });
     const [tab] = await chrome.tabs.query({ url: 'https://chzzk.naver.com/live/original-startup-fixture' });
+    if (checkOpening) {
+      // A ready original must be available before the key press. A round
+      // trip through Playwright for each request can exceed the real lookup
+      // deadline on a busy host. Fetch the actual fixture up front and serve
+      // only its three URLs from memory, still parsing and saving real bytes.
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [base], func: async base => {
+        const network = globalThis.fetch.bind(globalThis);
+        const ready = new Map(await Promise.all(['live.m3u8', 'init.mp4', 'first.m4s'].map(async file => {
+          const url = base + '/' + file;
+          const response = await network(url);
+          if (!response.ok) throw new Error('Missing broadcast fixture ' + file);
+          return [url, await response.arrayBuffer()];
+        })));
+        globalThis.fetch = async (input, options) => {
+          const bytes = ready.get(String(input));
+          if (!bytes) return network(input, options);
+          options?.signal?.throwIfAborted();
+          return new Response(bytes);
+        };
+      } });
+    }
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
       document.documentElement.dataset.screenRecorderStarts = '0';
       const start = MediaRecorder.prototype.start;
@@ -228,7 +385,7 @@ for (const { name, rewind = false, replace = false } of [
         return start.apply(this, args);
       };
     } });
-  });
+  }, { base, checkOpening });
   const readState = () => worker.evaluate(async () => (await chrome.storage.local.get('recordingState')).recordingState);
   const readFirstChunk = recordingId => generator.evaluate(async id => {
     const { getChunksByRecordingId } = await import('/shared/idb.js');
@@ -263,7 +420,7 @@ for (const { name, rewind = false, replace = false } of [
   await expect(page.locator('#crop-clip-seek-feedback')).toHaveText('원본 저장 중');
   if (!rewind) await expect(page.locator('html')).toHaveAttribute('data-screen-recorder-starts', '0');
   if (readOpening) {
-    await expect.poll(readOpening).toMatchObject({ lookup: { audio: 1 }, prepared: 0, pictures: 0, audio: 0 });
+    await expect.poll(readOpening).toMatchObject({ lookup: { audio: 1 }, lookups: 1, prepared: 0, pictures: 0, audio: 0 });
     expect((await readOpening()).lookup.pictures).toBeGreaterThan(0);
   }
   await expect.poll(async () => (await readState()).startedAt ?? 0).toBeGreaterThan(0);

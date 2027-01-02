@@ -114,6 +114,7 @@ export interface RecordingPartRecord {
   videoBitsPerSecond?: number;
   startupTrimSeconds?: number;
   inspectStartup?: true;
+  preserveAudioStart?: true;
   repairVideoGaps?: true;
   removedVideoGapSeconds?: number;
   originalStreamStart?: number;
@@ -137,6 +138,7 @@ export interface RecordingChunkRecord {
   frameRate?: number;
   videoBitsPerSecond?: number;
   inspectStartup?: true;
+  preserveAudioStart?: true;
   repairVideoGaps?: true;
   originalStreamStart?: number;
   originalStreamFallback?: true;

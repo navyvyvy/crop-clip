@@ -152,6 +152,19 @@ test('stop must report success when checkpoint recovery saved the result', async
   assert.equal(response.ok, true, 'opening the saved result resets state to idle, which is still a successful recovery');
 });
 
+test('only the first screen checkpoint can protect recovered live audio, including region recordings', async () => {
+  for (const mode of ['full', 'region']) {
+    for (const recovered of [true, false]) {
+      const f = fixture();
+      f.state = { ...f.state, mode };
+      f.chunks[0].frameRate = 30;
+      f.chunks[recovered ? 0 : 1].preserveAudioStart = true;
+      assert.equal((await f.api.finalizeRecordingFromChunks('clip', 2000, {})).ok, true);
+      assert.equal(f.parts[0].preserveAudioStart, recovered ? true : undefined);
+    }
+  }
+});
+
 test('only a valid full-recording startup marker reaches the saved file', async () => {
   for (const [mode, marker, expected] of [['full', 1.5, 1.5], ['full', 20, undefined], ['region', 1.5, undefined]]) {
     const f = fixture();

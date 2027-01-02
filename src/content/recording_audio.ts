@@ -3,8 +3,21 @@ import { PLAYBACK_AUDIO_PREFIX_SECONDS } from "../shared/types.js";
 
 // The player delivers sound to captureStream before it reaches the speakers.
 // Keep a small native FIFO on one player. It needs no polling or encoder.
-const HISTORY_PACKETS = 12;
+// Native delivery continues while the first picture blocks the main thread.
+// Allow 165ms of startup work plus the prefix on the measured 20ms packets.
+// Only the matched prefix below can be written to the recording.
+const HISTORY_PACKETS = 24;
 const MAX_PREFIX_US = PLAYBACK_AUDIO_PREFIX_SECONDS * US_PER_SECOND;
+const MAX_DEVICE_DELAY_US = MAX_PREFIX_US / 2;
+
+// A newly created AudioContext can underestimate an already playing device.
+// Only compare packets past the FIFO, on the same clock as the first picture.
+// The smaller observation excludes time queued behind a busy main thread.
+export function playbackDelayUs(deviceSeconds: number, observedUs?: number) {
+  const device = Number.isFinite(deviceSeconds) && deviceSeconds > 0 ? deviceSeconds * US_PER_SECOND : 0;
+  const measured = observedUs && observedUs > 0 && observedUs <= MAX_DEVICE_DELAY_US + 20 * US_PER_MS ? observedUs : 0;
+  return Math.round(Math.min(MAX_DEVICE_DELAY_US, Math.max(device, measured)));
+}
 
 export function readPlayerAudio(track: MediaStreamTrack, maxBufferSize: number) {
   const Processor = (globalThis as typeof globalThis & {
@@ -23,6 +36,7 @@ export function keepPlaybackAudio(track: MediaStreamTrack) {
     snapshot() {
       const reader = readable.getReader();
       const packets: AudioData[] = [];
+      let observedUs = Infinity;
       let closed = false;
       function close() {
         if (closed) return;
@@ -33,11 +47,20 @@ export function keepPlaybackAudio(track: MediaStreamTrack) {
       }
       void (async () => {
         try {
-          while (!closed && packets.length < HISTORY_PACKETS + 2) {
+          while (!closed) {
             const { value, done } = await reader.read();
             if (done) return;
-            if (closed) value.close();
-            else packets.push(value);
+            if (closed) {
+              value.close();
+              return;
+            }
+            // The first composite can block delivery of several fresh
+            // packets. Measure through encoder setup, retaining only the join.
+            if (packets.length >= HISTORY_PACKETS) {
+              observedUs = Math.min(observedUs, performance.now() * US_PER_MS - value.timestamp);
+            }
+            if (packets.length < HISTORY_PACKETS + 2) packets.push(value);
+            else value.close();
           }
         } finally {
           await reader.cancel();
@@ -45,6 +68,7 @@ export function keepPlaybackAudio(track: MediaStreamTrack) {
       })().catch(close);
       return {
         close,
+        get observedUs() { return observedUs; },
         prepend(first: AudioData, pictureUs: number, latencyUs: number) {
           try {
             return prependPlaybackAudio(packets, first, pictureUs, latencyUs);

@@ -8,7 +8,7 @@ export interface PlaybackSource {
 
 export type RecordingControlMessage =
   | { type: "START_FULL_RECORDING"; playback?: PlaybackSource }
-  | { type: "START_RECORDING" }
+  | { type: "START_RECORDING"; playback?: PlaybackSource }
   | { type: "STOP_RECORDING"; recordingId?: string }
   | { type: "CANCEL_RECORDING"; recordingId?: string };
 

@@ -48,7 +48,8 @@ assert.match(sourceText, /applyBorderGeometry\(border, region, renderedRect\)/);
 assert.match(sourceText, /const bounds = selectionBounds;/);
 assert.match(controllerText, /getContext\("2d", \{ alpha: false, desynchronized: !preferSoftware \}\)/);
 assert.match(controllerText, /new OffscreenCanvas\(output\.width, output\.height\)/);
-const capturePosition = controllerText.indexOf("const canvasStream = frameCapture?.stream ?? canvas.captureStream(manualCanvasCapture ? 0 : frameRate);");
+assert.match(controllerText, /canvas\.captureStream\(manualCanvasCapture \? 0 : frameRate\)/);
+const capturePosition = controllerText.indexOf("const canvasStream = frameCapture?.stream ?? captureCanvas();");
 const firstPaintPosition = controllerText.indexOf("paintPlacements(layout.placements);");
 assert.ok(capturePosition >= 0 && firstPaintPosition > capturePosition, 'create the capture before painting its first frame');
 assert.match(controllerText, /canvasTrack\?\.requestFrame\(\);\s+paintCanvas\(placements\);/);
@@ -542,6 +543,15 @@ assertMixedLayout([
   { ids: ["B", "C"], direction: "vertical" },
   { ids: ["C", "D"], direction: "vertical" },
 ], [["A"], ["B", "C", "D"]], "horizontal");
+
+const odd = { id: "A", x: 0, y: 0, width: 853, height: 479 };
+const fitted = computeDirectLayout([odd], true);
+assert.deepEqual(fitted.output, { width: 852, height: 478 });
+assert.deepEqual(fitted.placements[0], { crop: odd, dx: 0, dy: 0, dw: 852, dh: 478 });
+const pair = [odd, { ...odd, id: "B", x: 853, width: 100 }];
+const padded = computeDirectLayout(pair, true);
+assert.deepEqual(padded.output, { width: 954, height: 480 });
+assert.deepEqual(padded.placements, computeDirectLayout(pair).placements);
 
 const grid = computeDirectLayout([
   { id: "A", x: 0, y: 0, width: 100, height: 100 },

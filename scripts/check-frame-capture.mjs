@@ -5,7 +5,7 @@ import { createPictureClock, createRecordingTimeline, OPENING_BUFFER_MS } from '
 import { isRecordingGap, pausedDurationMs, screenElapsedMs } from '../dist/shared/recording_time.js';
 import { isFullHdRecordingSize } from '../dist/shared/types.js';
 import { createVideoFrameCapture, getNextRecordingFrameDeadline, supportsDirectFrameCapture } from '../dist/content/frame_capture.js';
-import { prependPlaybackAudio } from '../dist/content/recording_audio.js';
+import { keepPlaybackAudio, playbackDelayUs, prependPlaybackAudio } from '../dist/content/recording_audio.js';
 import { findRepairableVideoGaps, readGapProbe } from '../dist/result/webm_gap_repair.js';
 
 const packets = [
@@ -214,17 +214,24 @@ await tick();
 
 const delayed = { ...hd, format: "RGBA" };
 const cancelled = createVideoFrameCapture(delayed, error => errors.push(error), 1000 / 30);
-cancelled.beginOpening();
+const canvasWindow = cancelled.beginOpening();
 const held = [];
-for (let i = 0; i < 14; i++) {
+for (let i = 0; i < 25; i++) {
   now += 34;
   delayed.currentTime = i / 30;
   assert.equal(cancelled.paint(drawFrame, true, 'opening'), true);
   held.push(frames.at(-1));
 }
-assert.ok(held[0].closed && held[1].closed, 'expire snapshots outside the opening window');
-assert.equal(cancelled.firstPicture.position, 2 / 30, 'only advertise a position still retained in the queue');
+assert.equal(canvasWindow, 2_000, 'a color conversion must not shorten the player opening window');
+assert.equal(cancelled.firstPicture.position, 0, 'keep the first full picture during a slow canvas start');
+assert.ok(!held[0].closed && held.filter(frame => !frame.closed).length <= 12);
 assert.equal(held.at(-1).closed, undefined);
+now += canvasWindow;
+delayed.currentTime = 3;
+assert.equal(cancelled.paint(drawFrame, true, 'opening'), true);
+held.push(frames.at(-1));
+assert.ok(held[0].closed && held[1].closed, 'expire snapshots outside the opening window');
+assert.equal(cancelled.firstPicture.position, 3, 'only advertise a position still retained in the queue');
 cancelled.discardOpening();
 assert.ok(held.every(f => f.closed), 'a failed preparation must release its snapshots');
 cancelled.close();
@@ -529,6 +536,35 @@ for (const mode of ['supported', 'unsupported', 'busy', 'slow-probe', 'slow-flus
   encoder.close();
 }
 
+// A busy first composite delays both initial deliveries beyond the clock
+// limit. A later packet corrects the estimate without retaining extra audio.
+{
+  const time = now;
+  now = 2_000;
+  const closed = new Set();
+  let cancelled = 0;
+  globalThis.MediaStreamTrackProcessor = class {
+    readable = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 29; i++) {
+          controller.enqueue({ timestamp: 1_360_000 + i * 20_000, close() { closed.add(i); } });
+        }
+      },
+      cancel() { cancelled++; },
+    });
+  };
+  const snapshot = keepPlaybackAudio({}).snapshot();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(playbackDelayUs(0.058, snapshot.observedUs), 80_000);
+  assert.deepEqual([...closed], [26, 27, 28]);
+  snapshot.close();
+  await tick();
+  assert.equal(closed.size, 29);
+  assert.equal(cancelled, 1);
+  delete globalThis.MediaStreamTrackProcessor;
+  now = time;
+}
+
 // The two readers see the same packet at the join. Only the tail corresponding
 // to the first picture may precede it, including a partial stereo packet.
 {
@@ -544,7 +580,32 @@ for (const mode of ['supported', 'unsupported', 'busy', 'slow-probe', 'slow-flus
     });
     const history = Array.from({ length: 13 }, (_, i) => packet(i));
     const first = packet(12);
-    const audio = prependPlaybackAudio(history, first, 1_007_000, 80_000);
+    assert.equal(playbackDelayUs(0.058, 80_130), 80_000, 'a cold device estimate must not drop 44ms of live sound');
+    assert.equal(playbackDelayUs(0.058, 79_920), 79_920);
+    assert.equal(playbackDelayUs(0.058, 210_000), 58_000, 'do not use a stalled or unrelated clock');
+    assert.equal(playbackDelayUs(0.058, -12_000), 58_000);
+    assert.equal(playbackDelayUs(0, Infinity), 0);
+    const audio = prependPlaybackAudio(history, first, 1_007_000, playbackDelayUs(0.058, 80_130));
+    // A blocked renderer reads the native FIFO only after another 10 packets
+    // have arrived. The old 12-slot queue left just two before the join.
+    const closed = [];
+    globalThis.MediaStreamTrackProcessor = class {
+      constructor({ maxBufferSize }) {
+        this.readable = new ReadableStream({
+          start(controller) {
+            for (let i = 22 - maxBufferSize; i < 22; i++) {
+              controller.enqueue({ ...packet(i), close() { closed.push(i); } });
+            }
+          },
+        });
+      }
+    };
+    const late = keepPlaybackAudio({}).snapshot();
+    await new Promise(resolve => setImmediate(resolve));
+    const recovered = late.prepend(first, 1_007_000, 80_000);
+    assert.deepEqual(recovered.data, audio.data, 'a late first read must preserve the complete waveform');
+    assert.equal(closed.length, 24);
+    delete globalThis.MediaStreamTrackProcessor;
     assert.equal(audio.timestamp, 827_000);
     assert.equal(audio.numberOfFrames, 153);
     const channel = base => Array.from({ length: 153 }, (_, i) => base + 107 + i);
@@ -679,7 +740,7 @@ for (const [discard, delay, aligned] of [[false, 0], [true, 0], [false, 80_000],
 // only for its cleanup reply and bound the lifetime of an unresponsive worker.
 {
   const source = fs.readFileSync(new URL('../src/content/software_recording.ts', import.meta.url), 'utf8');
-  const body = ts.transpile(source.slice(source.indexOf('function releaseWorker('), source.indexOf('export function canUseSoftwareRecording(')), { target: ts.ScriptTarget.ES2022 });
+  const body = ts.transpile(source.slice(source.indexOf('function releaseWorker('), source.indexOf('export function isLivePlayer(')), { target: ts.ScriptTarget.ES2022 });
   const connect = new Function(body + ';return connectAudioInput;')();
   const packets = [];
   let read, cancelled = 0;
@@ -751,6 +812,17 @@ for (const change of [{ enableOriginalStreamRecording: false }, { outputFormat: 
 }
 assert.equal(canUseSoftwareRecording(hd, fallbackSettings), true);
 assert.equal(canUseSoftwareRecording(hd, { ...fallbackSettings, enableOriginalStreamRecording: false }), false);
+globalThis.OffscreenCanvas = class {};
+for (const enableOriginalStreamRecording of [true, false]) {
+  for (const full of [true, false]) {
+    const player = { ...standardPlayer, duration: Infinity, currentSrc: 'blob:live' };
+    const settings = { ...fallbackSettings, enableOriginalStreamRecording };
+    assert.equal(canUseSoftwareRecording(player, settings, full), true);
+    assert.equal(canUseSoftwareRecording(player, { ...settings, enable60fps: true, outputFormat: 'mp4', recordingCodec: 'hevc' }, full), true);
+    assert.equal(canUseSoftwareRecording({ ...player, mediaKeys: {} }, settings, false), false);
+  }
+}
+delete globalThis.OffscreenCanvas;
 delete globalThis.MediaStreamTrackProcessor;
 delete globalThis.CROPCLIP_SOFTWARE_RECORDING_SOURCE;
 assert.equal(canUseSoftwareRecording(standardPlayer, fallbackSettings), false);
@@ -844,5 +916,17 @@ for (const [previous, gap, expected] of [
 const slowSource = Array.from({ length: 16 }, (_, i) => 1 + i * 0.15);
 assert.deepEqual(findRepairableVideoGaps(slowSource, 30, { opening: false, middle: true }), [],
   'do not shorten a continuously low frame rate source');
+{
+  const frames = [0];
+  const advance = seconds => frames.push(frames.at(-1) + seconds);
+  for (let i = 0; i < 140; i++) advance(1 / 30);
+  for (const gap of [.113, .155, .1, .143, .14, .235, .184, .167, .133, .882]) advance(gap);
+  for (let i = 0; i < 70; i++) advance(1 / 30);
+  advance(.127);
+  const repairs = findRepairableVideoGaps(frames, 30, { opening: true, middle: true });
+  assert.equal(repairs.length, 8);
+  assert.ok(repairs.some(g => g.end - g.start > .84), 'preserve repair of the long stall despite smaller gaps');
+  assert.ok(repairs.every((g, i) => !i || repairs[i - 1].end <= g.start), 'filters need chronological intervals');
+}
 console.log('recording timeline and encoder gap checks passed');
 console.log('frame capture color path, backpressure and cleanup checks passed');

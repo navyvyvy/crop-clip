@@ -1,20 +1,23 @@
 import type { PlaybackSource } from "../shared/messages.js";
 import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
-import { STANDARD_RECORDING_FRAME_RATE, type Settings } from "../shared/types.js";
+import { HIGH_RECORDING_FRAME_RATE, STANDARD_RECORDING_FRAME_RATE, type Settings } from "../shared/types.js";
+import { drawRecordingLayout, type DirectLayout } from "./crop_layout.js";
 import { createVideoFrameCapture, getNextRecordingFrameDeadline } from "./frame_capture.js";
 import { getVideoStream } from "./player_capture.js";
 import { keepPlaybackAudio, type PlaybackAudio } from "./recording_audio.js";
 import { stopRecordingStream } from "./recording_session.js";
-import { bufferRecordingAudio, canUseSoftwareRecording, type BufferedAudio } from "./software_recording.js";
+import { bufferRecordingAudio, canUseSoftwareRecording, isLivePlayer, type BufferedAudio } from "./software_recording.js";
 
-const interval = MILLISECONDS_PER_SECOND / STANDARD_RECORDING_FRAME_RATE;
+type OpeningLayout = (video: HTMLVideoElement, settings: Settings, full: boolean) => DirectLayout | undefined;
 type Standby = { video: HTMLVideoElement; src: string; source: MediaStream; playback: PlaybackAudio; events: AbortController };
 
 // Keep the player's inputs only. A ready original must never start a second encoder.
-function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, onDetached: (video: HTMLVideoElement) => void, onClose: () => void, standby?: Standby) {
+function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, layout: DirectLayout, full: boolean, highRate: boolean,
+  onDetached: (video: HTMLVideoElement) => void, onClose: () => void, standby?: Standby) {
   const { videoWidth: width, videoHeight: height } = video;
   let playbackRate = video.playbackRate;
-  const outputWidth = width - width % 2;
+  const interval = MILLISECONDS_PER_SECOND / (highRate ? HIGH_RECORDING_FRAME_RATE : STANDARD_RECORDING_FRAME_RATE);
+  const direct = full && width === layout.output.width && height === layout.output.height;
   const events = new AbortController();
   let fail: (error: Error) => void = close;
   const frames = createVideoFrameCapture(video, error => fail(error), interval);
@@ -47,10 +50,10 @@ function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, onDetac
   }
   function paint() {
     return frames!.paint(() => {
-      surface ??= new OffscreenCanvas(outputWidth, height);
-      surface.getContext("2d", { alpha: false })!.drawImage(video, 0, 0, outputWidth, height);
+      surface ??= new OffscreenCanvas(layout.output.width, layout.output.height);
+      drawRecordingLayout(surface.getContext("2d", { alpha: false })!, video, layout.placements);
       return surface;
-    }, true, "opening", width === outputWidth);
+    }, true, "opening", direct);
   }
   const sample: VideoFrameRequestCallback = (_, { mediaTime }) => {
     if (!valid()) return close();
@@ -70,7 +73,7 @@ function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, onDetac
   };
   if (!frames) return close();
   try {
-    const windowMs = frames.beginOpening();
+    const windowMs = frames.beginOpening(!direct);
     source ??= getVideoStream(video, onDetached);
     const [audio] = source?.getAudioTracks() ?? [];
     if (!audio || !valid()) return close();
@@ -87,11 +90,11 @@ function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, onDetac
     return close();
   }
   return {
-    playback, video, close,
+    playback, video, full, highRate, close,
     get active() { return !events.signal.aborted; },
-    take(player: HTMLVideoElement, output: { width: number; height: number }, onError: (error: Error) => void) {
+    take(player: HTMLVideoElement, requested: DirectLayout, onError: (error: Error) => void) {
       if (!valid() || player !== video || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
-        || outputWidth !== output.width || height !== output.height
+        || JSON.stringify(layout) !== JSON.stringify(requested)
         || !source || !sound || source.getAudioTracks()[0]?.readyState !== "live") return close();
       stopSampling();
       fail = onError;
@@ -102,7 +105,7 @@ function bufferPlayer(video: HTMLVideoElement, playback: PlaybackSource, onDetac
 
 export type RecordingOpening = NonNullable<ReturnType<typeof bufferPlayer>>;
 
-export function createOpeningCapture(onDetached: (video: HTMLVideoElement) => void) {
+export function createOpeningCapture(onDetached: (video: HTMLVideoElement) => void, getLayout: OpeningLayout) {
   let pending: RecordingOpening | undefined;
   let owner: string | undefined;
   let standby: Standby | undefined;
@@ -114,8 +117,8 @@ export function createOpeningCapture(onDetached: (video: HTMLVideoElement) => vo
     standby = undefined;
   }
   function syncPlayback(video: HTMLVideoElement | null, settings: Settings) {
-    if (pending || !video || !settings.enableOriginalStreamRecording || video.duration !== Infinity
-      || !video.currentSrc.startsWith("blob:") || video.sinkId || video.mediaKeys || video.paused || video.ended
+    if (pending || !video || !isLivePlayer(video)
+      || video.sinkId || video.paused || video.ended
       || video.muted || !video.volume || video.seeking || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
       || !canUseSoftwareRecording(video, settings)) return releaseStandby();
     if (standby?.video === video && standby.src === video.currentSrc) return;
@@ -135,18 +138,21 @@ export function createOpeningCapture(onDetached: (video: HTMLVideoElement) => vo
       if (source) stopRecordingStream(source);
     }
   }
-  function begin(video: HTMLVideoElement, playback: PlaybackSource, settings: Settings) {
+  function begin(video: HTMLVideoElement, playback: PlaybackSource, settings: Settings, full: boolean) {
     pending?.close();
-    if (!settings.enableOriginalStreamRecording || video.paused || video.seeking || video.playbackRate <= 0
+    if (video.paused || video.seeking || video.playbackRate <= 0
       || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA || !video.requestVideoFrameCallback
       || (!settings.allowMutedRecording && (video.muted || video.volume === 0))
-      || !canUseSoftwareRecording(video, settings)) return releaseStandby();
+      || !canUseSoftwareRecording(video, settings, full)) return releaseStandby();
+    const layout = getLayout(video, settings, full);
+    if (!layout) return;
     if (standby && (standby.video !== video || standby.src !== playback.src || video.muted || !video.volume
       || standby.source.getAudioTracks()[0]?.readyState !== "live")) releaseStandby();
     const input = standby;
     standby = undefined;
     input?.events.abort();
-    pending = bufferPlayer(video, playback, onDetached, () => { pending = undefined; owner = undefined; }, input);
+    pending = bufferPlayer(video, playback, layout, full, settings.enable60fps, onDetached,
+      () => { pending = undefined; owner = undefined; }, input);
   }
   return {
     begin, syncPlayback, releaseStandby,
@@ -154,10 +160,11 @@ export function createOpeningCapture(onDetached: (video: HTMLVideoElement) => vo
       if (standby?.video === video) releaseStandby();
       if (pending?.video === video) pending.close();
     },
-    prepare(video: HTMLVideoElement, playback: PlaybackSource | undefined, settings: Settings, id: string) {
-      if (!pending || pending.video !== video || !playback || pending.playback.requestedAt !== playback.requestedAt
+    prepare(video: HTMLVideoElement, playback: PlaybackSource | undefined, settings: Settings, id: string, full: boolean) {
+      if (!pending || pending.video !== video || pending.full !== full || pending.highRate !== settings.enable60fps
+        || !playback || pending.playback.requestedAt !== playback.requestedAt
         || pending.playback.src !== playback.src || (owner && owner !== id)) {
-        begin(video, { src: video.currentSrc, position: video.currentTime, requestedAt: Date.now() }, settings);
+        begin(video, { src: video.currentSrc, position: video.currentTime, requestedAt: Date.now() }, settings, full);
       }
       if (pending) owner = id;
     },

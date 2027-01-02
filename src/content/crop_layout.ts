@@ -138,7 +138,32 @@ function getGroupedLayout(crops: DirectCrop[]): DirectLayout | null {
   return best?.layout ?? null;
 }
 
-export function computeDirectLayout(crops: DirectCrop[]): DirectLayout {
+export function drawRecordingLayout(context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  video: HTMLVideoElement, placements: DirectCropPlacement[]): void {
+  context.fillStyle = "#000";
+  context.fillRect(0, 0, context.canvas.width, context.canvas.height);
+  for (const { crop, dx, dy, dw, dh } of placements) {
+    context.drawImage(video, crop.x, crop.y, crop.width, crop.height, dx, dy, dw, dh);
+  }
+}
+
+export function computeDirectLayout(crops: DirectCrop[], evenOutput = false): DirectLayout {
+  const layout = arrangeCrops(crops);
+  if (!evenOutput) return layout;
+  // NV12 requires an even coded size. Keep every selected edge. Fit a single
+  // picture (including 853x480) or pad a composite without moving its seams.
+  const { output, placements } = layout;
+  for (const axis of ["width", "height"] as const) {
+    if (output[axis] % 2 === 0) continue;
+    if (placements.length === 1) {
+      output[axis] = Math.max(2, output[axis] - 1);
+      placements[0][axis === "width" ? "dw" : "dh"] = output[axis];
+    } else output[axis]++;
+  }
+  return layout;
+}
+
+function arrangeCrops(crops: DirectCrop[]): DirectLayout {
   if (crops.length <= 1) {
     const crop = crops[0];
     return {

@@ -571,7 +571,10 @@ async function repairRecordedGaps(part: LoadedPart, opening: boolean, middle: bo
       await deleteFfmpegFile(ffmpeg, probeName, true);
       const { frames, hasAudio } = readGapProbe(typeof data === "string" ? data : new TextDecoder().decode(data));
       const gaps = findRepairableVideoGaps(frames, part.frameRate, {
-        opening, middle, preserveAudioStart: hasAudio && part.captureMethod === "screen",
+        // Live recordings can have a recovered prefix without a fallback
+        // badge. Older fallback files have only the badge. A VOD's frame
+        // rate alone must not disable repair of its first stalled picture.
+        opening, middle, preserveAudioStart: hasAudio && (part.preserveAudioStart === true || part.captureMethod === "screen"),
       });
       if (!gaps.length) return;
 

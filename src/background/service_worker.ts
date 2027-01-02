@@ -921,6 +921,7 @@ async function finalizeRecordingFromChunksUnlocked(recordingId: string, endedAt:
     blob,
     createdAt: actualEndedAt,
     frameRate: first.frameRate,
+    preserveAudioStart: originalStreamStart === undefined && first.preserveAudioStart === true ? true : undefined,
     videoBitsPerSecond: originalStreamStart === undefined ? first.videoBitsPerSecond : undefined,
     inspectStartup: state.mode === RECORDING_MODE.full && originalStreamStart === undefined
       && (first.inspectStartup === true || inspectStartup === true) ? true : undefined,
@@ -1142,7 +1143,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     if (message.type === "START_RECORDING") {
-      sendResponse(await startRecording(false, sourceTab));
+      sendResponse(await startRecording(false, sourceTab, message.playback));
       return;
     }
 

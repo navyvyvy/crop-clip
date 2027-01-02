@@ -5,6 +5,7 @@ interface VideoGap {
   start: number;
   end: number;
 }
+const MAX_REPAIRS = 8;
 
 // Require the trailing format row so a timed-out probe cannot produce a partial repair.
 export function readGapProbe(csv: string) {
@@ -40,7 +41,14 @@ export function findRepairableVideoGaps(timestamps: number[], frameRate: number 
     }
   }
   const removed = getRemovedGapSeconds(gaps);
-  return gaps.length <= 8 && removed <= 5 && (frames.at(-1) ?? 0) - removed >= 0.5 ? gaps : [];
+  if (removed > 5 || (frames.at(-1) ?? 0) - removed < 0.5) return [];
+  if (gaps.length <= MAX_REPAIRS) return gaps;
+  // A burst of short gaps must not suppress a much longer stall elsewhere.
+  // Leave sustained low frame rates alone. Only select the longest intervals
+  // when at least 90% of frame transitions are already continuous.
+  if (gaps.length * 10 > frames.length - 1) return [];
+  return gaps.sort((a, b) => (b.end - b.start) - (a.end - a.start))
+    .slice(0, MAX_REPAIRS).sort((a, b) => a.start - b.start);
 }
 
 export function getRemovedGapSeconds(gaps: readonly VideoGap[]): number {

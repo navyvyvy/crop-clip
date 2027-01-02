@@ -226,15 +226,19 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
   let advancingSource = false;
   let repeatedStart = false;
   let lastWriteAt = -Infinity;
-  function openingQueue(fromPlayer = false) {
+  function openingQueue(fromPlayer = false, composite = false) {
     if (queue) return queue;
-    const budgetMs = source && (source.videoHeight <= 480 || supportsDirectFrameCapture(source))
+    const budgetMs = source && (source.videoHeight <= 480 || (!composite && supportsDirectFrameCapture(source)))
       ? OPENING_BUFFER_MS : CANVAS_BUFFER_MS;
-    return queue = createWorkerQueue(frameIntervalMs, budgetMs, fromPlayer && budgetMs === OPENING_BUFFER_MS ? PLAYER_OPENING_MS : budgetMs);
+    // Bound allocations by picture count even for a 60 fps composite.
+    const budget = Math.min(budgetMs, frameIntervalMs * (budgetMs === CANVAS_BUFFER_MS ? 12 : 30));
+    // A full picture may need a canvas too (e.g. a decoder color conversion).
+    // That changes its surface budget, never the span covered from the click.
+    return queue = createWorkerQueue(frameIntervalMs, budget, fromPlayer ? PLAYER_OPENING_MS : budgetMs);
   }
   return {
     stream: new MediaStream([track]),
-    beginOpening() { return openingQueue(true).windowMs; },
+    beginOpening(composite = false) { return openingQueue(true, composite).windowMs; },
     get firstPicture() { return queue?.first; },
     discardOpening() {
       queue?.close();

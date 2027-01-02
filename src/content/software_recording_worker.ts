@@ -4,12 +4,12 @@ import { isRecordingGap } from "../shared/recording_time.js";
 import { isFullHdRecordingSize, STANDARD_RECORDING_FRAME_RATE } from "../shared/types.js";
 import { createRecordingTimeline, US_PER_SECOND } from "./recording_timeline.js";
 
-const FRAME_DURATION_US = Math.round(US_PER_SECOND / STANDARD_RECORDING_FRAME_RATE);
+let frameDurationUs = Math.round(US_PER_SECOND / STANDARD_RECORDING_FRAME_RATE);
 
 type Picture = { frame: VideoFrame; timestamp: number; direct: boolean };
 type CapturedPicture = Picture & { snapshot?: Promise<VideoFrame> };
 type SourceTracks = { video: ReadableStream<VideoFrame> | "frames" };
-type WorkerCommand = { type: "prepare"; width: number; height: number; format: "webm" | "mp4"; bitrate: number; hasAudio: boolean }
+type WorkerCommand = { type: "prepare"; width: number; height: number; format: "webm" | "mp4"; bitrate: number; frameRate: number; mimeType: string; hasAudio: boolean }
   | { type: "start"; captureStartedAt: number; audioDelayUs?: number; tracks: SourceTracks }
   | ({ type: "frame"; detach: boolean } & Picture)
   | { type: "pause" }
@@ -83,8 +83,8 @@ async function warmVideoEncoder(config: VideoEncoderConfig, output: EncodedVideo
   const { width, height } = config;
   const blank = new Uint8Array(width * height * 3 / 2);
   blank.fill(128, width * height);
-  const frame = new VideoFrame(blank, { format: "NV12", codedWidth: width, codedHeight: height, timestamp: 0, duration: FRAME_DURATION_US });
-  const preferences: HardwareAcceleration[] = isFullHdRecordingSize(width, height)
+  const frame = new VideoFrame(blank, { format: "NV12", codedWidth: width, codedHeight: height, timestamp: 0, duration: frameDurationUs });
+  const preferences: HardwareAcceleration[] = isFullHdRecordingSize(width, height) || config.codec?.startsWith("hvc1") || config.codec?.startsWith("hev1")
     ? ["prefer-hardware", "prefer-software"] : ["prefer-software"];
   try {
     for (const hardwareAcceleration of preferences) {
@@ -125,14 +125,21 @@ async function warmVideoEncoder(config: VideoEncoderConfig, output: EncodedVideo
 }
 
 async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Promise<void> {
-  const { format, width, height, bitrate, hasAudio } = command;
-  const videoSource = new EncodedVideoPacketSource("avc");
+  const { format, width, height, bitrate, hasAudio, frameRate } = command;
+  frameDurationUs = Math.round(US_PER_SECOND / frameRate);
+  const hevc = command.mimeType.match(/(?:hvc1|hev1)\.[\w.]+/)?.[0];
+  // A bare HEVC name is valid for MediaRecorder but has no WebCodecs
+  // profile. Retry that same native MIME type instead of encoding AVC.
+  if (!hevc && /(?:hvc1|hev1)/.test(command.mimeType)) throw new Error("H.265 프로필을 확인할 수 없습니다.");
+  const codec = hevc ? "hevc" : command.mimeType.includes("vp9") ? "vp9" : command.mimeType.includes("vp8") ? "vp8" : "avc";
+  const videoSource = new EncodedVideoPacketSource(codec);
   let audioCodec: "aac" | "opus" = "opus";
   if (format === "mp4" && hasAudio) {
     const support = await AudioEncoder.isConfigSupported({ codec: "mp4a.40.2", sampleRate: 48_000, numberOfChannels: 2, bitrate: 128_000 });
     if (support.supported) audioCodec = "aac";
   }
-  mimeType = format === "mp4" ? "video/mp4" : "video/x-matroska";
+  mimeType = hevc ? `video/mp4;codecs="${hevc},${audioCodec === "aac" ? "mp4a.40.2" : "opus"}"`
+    : format === "mp4" ? "video/mp4" : "video/x-matroska";
   const appendHeader = (data: Uint8Array) => { fragments.push(blobPart(data)); };
   recording = new Output({
     target: new NullTarget(),
@@ -147,8 +154,10 @@ async function prepare(command: Extract<WorkerCommand, { type: "prepare" }>): Pr
     audioSource = new AudioSampleSource({ codec: audioCodec, quality: new Quality({ bitrate: 128_000 }) });
     recording.addAudioTrack(audioSource);
   }
-  const config: VideoEncoderConfig = { codec: "avc1.420028", width, height, bitrate, framerate: STANDARD_RECORDING_FRAME_RATE,
-    bitrateMode: "constant", latencyMode: "quality", avc: { format: "avc" } };
+  const avc = frameRate > STANDARD_RECORDING_FRAME_RATE ? "avc1.42002a" : "avc1.420028";
+  const config: VideoEncoderConfig = { codec: hevc ?? (codec === "avc" ? avc : codec === "vp9" ? "vp09.00.41.08" : "vp8"),
+    width, height, bitrate, framerate: frameRate, bitrateMode: "constant", latencyMode: "quality",
+    ...(codec === "avc" ? { avc: { format: "avc" as const } } : {}) };
   let previousVideoUs = 0;
   let gapReported = false;
   const warming = warmVideoEncoder(config, (chunk, metadata) => {
@@ -210,7 +219,7 @@ async function copyPixels(frame: VideoFrame, timestamp: number, duration: number
 async function detachSurface(frame: VideoFrame, timestamp: number): Promise<VideoFrame> {
   let snapshot: VideoFrame;
   try {
-    const { bytes, init } = await copyPixels(frame, timestamp, FRAME_DURATION_US);
+    const { bytes, init } = await copyPixels(frame, timestamp, frameDurationUs);
     if (discarded) return frame;
     const options = { ...init, transfer: [bytes.buffer] };
     snapshot = new VideoFrame(bytes, options);
@@ -235,7 +244,7 @@ async function encodeVideo(): Promise<void> {
       if (discarded) return;
       const detached = frame !== value.frame;
       try {
-        await encodeFrame(detached ? frame : new VideoFrame(frame, { timestamp: value.timestamp, duration: FRAME_DURATION_US }));
+        await encodeFrame(detached ? frame : new VideoFrame(frame, { timestamp: value.timestamp, duration: frameDurationUs }));
       } finally {
         if (!detached) releaseFrame(frame);
         postMessage({ type: "frame-read", direct: value.direct, detached });
@@ -251,13 +260,13 @@ async function encodeVideo(): Promise<void> {
       try {
         await writing;
         if (discarded) return;
-        await encodeFrame(new VideoFrame(frame, { timestamp, duration: FRAME_DURATION_US }));
+        await encodeFrame(new VideoFrame(frame, { timestamp, duration: frameDurationUs }));
       } finally {
         releaseFrame(frame);
       }
       continue;
     }
-    const copied = copyPixels(frame, timestamp, frame.duration ?? FRAME_DURATION_US, copyBuffers.pop()).finally(() => releaseFrame(frame));
+    const copied = copyPixels(frame, timestamp, frame.duration ?? frameDurationUs, copyBuffers.pop()).finally(() => releaseFrame(frame));
     void copied.catch(() => {});
     writing = writing.then(async () => {
       const { bytes, init } = await copied;
@@ -325,7 +334,7 @@ async function stop(): Promise<void> {
   pictures?.close();
   // Use the last accepted picture, including queued frames awaiting encode.
   // Preserve the first packet even for a clip shorter than the output latency.
-  const endUs = lastPictureUs === undefined ? Infinity : Math.max(audioDelayUs + 1, lastPictureUs + FRAME_DURATION_US);
+  const endUs = lastPictureUs === undefined ? Infinity : Math.max(audioDelayUs + 1, lastPictureUs + frameDurationUs);
   writeAudioThrough(endUs, true);
   if (!pictures) await videoReader?.cancel();
   await Promise.all([capture, audioWrites]);

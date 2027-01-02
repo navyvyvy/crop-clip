@@ -1,7 +1,7 @@
 import { createRecordingController } from "./recording_controller.js";
 import { createOpeningCapture } from "./recording_opening.js";
-import { canUseSoftwareRecording, softwareRecordingEnabled } from "./software_recording.js";
-import type { DirectCrop } from "./crop_layout.js";
+import { canUseSoftwareRecording } from "./software_recording.js";
+import { computeDirectLayout, type DirectCrop } from "./crop_layout.js";
 import { getPlayerRecordingState, type PlayerRecordingState } from "./player_state.js";
 import { canvasToBlob } from "../shared/canvas.js";
 import type { ContentCommand, MessageResponse, PlaybackSource, RecordingControlMessage, RecordingProgress, RuntimeMessage } from "../shared/messages.js";
@@ -99,7 +99,13 @@ let removeBorderHandlers: (() => void) | null = null;
 let currentRecordingState: PlayerRecordingState = { status: RECORDING_STATUS.idle };
 let preparedRecordingId: string | undefined;
 let playerSettings: Settings = DEFAULT_SETTINGS;
-const openingCapture = createOpeningCapture(handleDetachedPlayer);
+const openingCapture = createOpeningCapture(handleDetachedPlayer, (video, settings, full) => {
+  if (full) return computeDirectLayout([{ x: 0, y: 0, width: video.videoWidth, height: video.videoHeight }], true);
+  const regions = settings.enableMultiRegion ? getCurrentRegionGeometries() : [getCurrentRegionGeometry()];
+  const crops = regions.map(region => region && computeDirectCropFromSelection(region, video))
+    .filter((crop): crop is DirectCrop => !!crop);
+  return crops.length ? computeDirectLayout(crops, true) : undefined;
+});
 type RecordingControlCommand = RecordingControlMessage["type"];
 let recordingCommandInFlight: RecordingControlCommand | null = null;
 let restartAfterStop: { full: boolean; playback?: PlaybackSource } | undefined;
@@ -729,11 +735,11 @@ function prepareEncoderDuringPlayback(event?: Event): void {
   void checkDirectRecordingEncoder().catch(() => {});
 }
 
-function beginFullRecordingInput(): PlaybackSource | undefined {
+function beginRecordingInput(full: boolean): PlaybackSource | undefined {
   const video = findPrimaryVideoElement();
   if (!video) return;
   const playback = { src: video.currentSrc, position: video.currentTime, requestedAt: Date.now() };
-  openingCapture.begin(video, playback, playerSettings);
+  openingCapture.begin(video, playback, playerSettings, full);
   return playback;
 }
 
@@ -757,7 +763,7 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
   }
 
   if (type === "CANCEL_RECORDING" && !recordingId) return;
-  if (type === "START_FULL_RECORDING") playback ??= beginFullRecordingInput();
+  if (type === "START_FULL_RECORDING" || type === "START_RECORDING") playback ??= beginRecordingInput(type === "START_FULL_RECORDING");
   recordingCommandInFlight = type;
   let succeeded = false;
   let startedRecordingId: string | undefined;
@@ -765,9 +771,9 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
     syncRecordingCommandButtons();
     showPlayerFeedback(type === "STOP_RECORDING" ? "녹화를 종료하고 저장 중입니다."
       : type === "CANCEL_RECORDING" ? "녹화를 취소 중입니다." : "녹화를 시작 중입니다.");
-    const message: RecordingControlMessage = type === "START_FULL_RECORDING"
+    const message: RecordingControlMessage = type === "START_FULL_RECORDING" || type === "START_RECORDING"
       ? { type, playback }
-      : type === "CANCEL_RECORDING" || type === "STOP_RECORDING" ? { type, recordingId } : { type };
+      : { type, recordingId };
     const response = type === "STOP_RECORDING" && getDirectRecording()
       ? await stopDirectRecording(recordingId)
       : await sendRuntimeMessage<{ recordingId: string }>(message);
@@ -796,7 +802,7 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
 async function toggleRecording(full = false): Promise<void> {
   if (recordingCommandInFlight === "STOP_RECORDING" && getDirectRecording()?.stopRequested) {
     // Retain the user's first click, including its position in the buffered broadcast.
-    restartAfterStop ??= { full, playback: full ? beginFullRecordingInput() : undefined };
+    restartAfterStop ??= { full, playback: beginRecordingInput(full) };
     return;
   }
   const recording = currentRecordingState.status === RECORDING_STATUS.recording && !isSaving(currentRecordingState.mode === RECORDING_MODE.full);
@@ -1474,7 +1480,7 @@ function attachBorderControls(border: HTMLDivElement, index: number): () => void
 
 function syncPlaybackAudio(): void {
   if (!isChzzkPage || document.hidden || !location.pathname.startsWith("/live/")
-    || !playerSettings.enableOriginalStreamRecording || currentRecordingState.recordingElsewhere
+    || currentRecordingState.recordingElsewhere
     || currentRecordingState.status === RECORDING_STATUS.recording) return openingCapture.releaseStandby();
   openingCapture.syncPlayback(findPrimaryVideoElement(), playerSettings);
 }
@@ -2520,11 +2526,10 @@ function findPrimaryVideoElement(): HTMLVideoElement | null {
 if (isExtensionContextAvailable()) {
   chrome.runtime.onMessage.addListener((message: ContentCommand, _sender, sendResponse: (response: MessageResponse<boolean | RecordingProgress> | RegionGeometryResponse | RegionGeometriesResponse) => void) => {
     if (message.type === "PREPARE_DIRECT_RECORDING") {
-      const video = (softwareRecordingEnabled && message.fullPlayer) || message.settings.recordingCodec === "hevc"
-        ? findPrimaryVideoElement() : null;
-      const preferSoftware = Boolean(message.fullPlayer) && canUseSoftwareRecording(video, message.settings);
-      if (video && preferSoftware && message.settings.enableOriginalStreamRecording) {
-        openingCapture.prepare(video, message.playback, message.settings, message.recordingId);
+      const video = findPrimaryVideoElement();
+      const preferSoftware = canUseSoftwareRecording(video, message.settings, Boolean(message.fullPlayer));
+      if (video && preferSoftware) {
+        openingCapture.prepare(video, message.playback, message.settings, message.recordingId, Boolean(message.fullPlayer));
       }
       const prepare = message.fullPlayer && message.settings.enableOriginalStreamRecording
         ? Promise.resolve() : prepareDirectRecordingEncoder(message.settings,
@@ -2534,7 +2539,10 @@ if (isExtensionContextAvailable()) {
           preparedRecordingId = message.recordingId;
           sendResponse({ ok: true });
         })
-        .catch((error: Error) => sendResponse({ ok: false, error: error.message }));
+        .catch((error: Error) => {
+          openingCapture.cancel(message.recordingId);
+          sendResponse({ ok: false, error: error.message });
+        });
       return true;
     }
 

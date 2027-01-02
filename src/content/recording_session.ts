@@ -19,6 +19,7 @@ export interface DirectRecordingSession {
   mimeType: string;
   stabilizeStartup?: boolean;
   inspectStartup?: true;
+  preserveAudioStart?: true;
   repairVideoGaps?: true;
   startupTrimSeconds?: number;
   originalStreamStart?: number;
