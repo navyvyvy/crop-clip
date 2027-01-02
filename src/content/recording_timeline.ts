@@ -2,6 +2,8 @@ import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
 
 export const CANVAS_BUFFER_MS = 400;
 export const OPENING_BUFFER_MS = MILLISECONDS_PER_SECOND;
+// A player request also spans the extension round trip and the original lookup.
+export const PLAYER_OPENING_MS = 2 * MILLISECONDS_PER_SECOND;
 export const US_PER_MS = 1_000;
 export const US_PER_SECOND = MILLISECONDS_PER_SECOND * US_PER_MS;
 
@@ -47,11 +49,11 @@ export function createRecordingTimeline(startedAt: number) {
     let currentSegment = -1;
     let offsetUs = 0;
     let nextUs = 0;
-    return (sourceUs: number, sampleDurationUs?: number): number | undefined => {
+    return (sourceUs: number, sampleDurationUs?: number, segmentDelayUs = 0): number | undefined => {
       if (paused) return undefined;
       const now = performance.now();
       // Keep room for the frames already queued when the worker starts late.
-      if (!receivedSample) origin = Math.max(origin, now - OPENING_BUFFER_MS);
+      if (!receivedSample) origin = Math.max(origin, now - PLAYER_OPENING_MS);
       receivedSample = true;
       const elapsedUs = segmentStartUs + Math.round((now - origin) * US_PER_MS);
       const first = currentSegment !== segment;
@@ -60,7 +62,9 @@ export function createRecordingTimeline(startedAt: number) {
         // Direct pictures share the main thread's clock. Waiting for a repaint
         // after resume must not shift the entire segment ahead of the audio.
         const anchor = sampleDurationUs === undefined ? resumeVideoUs : undefined;
-        offsetUs = Math.max(nextUs, segmentStartUs) - (anchor ?? sourceUs);
+        // The recovered prefix already counts towards nextUs. Apply device
+        // latency to the segment boundary only, never to the previous tail.
+        offsetUs = Math.max(nextUs, segmentStartUs + segmentDelayUs) - (anchor ?? sourceUs);
       }
 
       let pts = sourceUs + offsetUs;

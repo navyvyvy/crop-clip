@@ -1,5 +1,5 @@
 import { isRecordingGap } from "../shared/recording_time.js";
-import { HIGH_RECORDING_FRAME_RATE, STANDARD_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, WEBM_REPAIR_MIN_GAP_SECONDS } from "../shared/types.js";
+import { HIGH_RECORDING_FRAME_RATE, PLAYBACK_AUDIO_PREFIX_SECONDS, STANDARD_RECORDING_FRAME_RATE, STARTUP_SHORT_STALL_SECONDS, STARTUP_SHORT_STALL_WINDOW_SECONDS, STARTUP_STALL_WINDOW_SECONDS, WEBM_REPAIR_MIN_GAP_SECONDS } from "../shared/types.js";
 
 interface VideoGap {
   start: number;
@@ -19,7 +19,7 @@ export function readGapProbe(csv: string) {
   return { frames, hasAudio: /^stream,audio(?:,|\r?$)/m.test(csv) };
 }
 
-export function findRepairableVideoGaps(timestamps: number[], frameRate: number | undefined, { opening, middle }: { opening: boolean; middle: boolean }): VideoGap[] {
+export function findRepairableVideoGaps(timestamps: number[], frameRate: number | undefined, { opening, middle, preserveAudioStart }: { opening: boolean; middle: boolean; preserveAudioStart?: boolean }): VideoGap[] {
   // The probe owns this array. Only reordered frames need a presentation-order sort.
   const frames = timestamps;
   if (frames.some((time, index) => index > 0 && time < frames[index - 1])) frames.sort((a, b) => a - b);
@@ -33,7 +33,10 @@ export function findRepairableVideoGaps(timestamps: number[], frameRate: number 
       && gap >= (previous < STARTUP_SHORT_STALL_WINDOW_SECONDS ? STARTUP_SHORT_STALL_SECONDS : WEBM_REPAIR_MIN_GAP_SECONDS);
     const middleGap = middle && isRecordingGap(previous, gap);
     if ((openingGap || middleGap) && gap <= 2) {
-      gaps.push({ start: previous + frameSeconds, end: next });
+      // The audio filter removes the exact same interval as the video. A late
+      // second picture must not cut out sound just recovered at the button press.
+      const start = Math.max(previous + frameSeconds, preserveAudioStart ? PLAYBACK_AUDIO_PREFIX_SECONDS : 0);
+      if (next > start) gaps.push({ start, end: next });
     }
   }
   const removed = getRemovedGapSeconds(gaps);

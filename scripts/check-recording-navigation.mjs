@@ -64,13 +64,21 @@ for (const outputFormat of ['webm', 'mp4']) for (const prepared of [true, false]
       return prepared ? ok() : fail('encoder preparation failed');
     };
     const saveRecordingState = async () => { order.push('recording'); };
-    const getPlayerRegionGeometry = async () => ok({});
+    const getPlayerRegionGeometry = async () => order.failGeometry ? fail('no player') : ok({});
+    const cancelDirectRecording = async (tab, id) => { order.push(['cancel', tab, id]); };
+    const markRecordingErrorIfCurrent = async id => { order.push(['error', id]); };
     const loadRecordingState = async () => ({ status: 'recording', recordingId: 'new-recording' });
     ${ts.transpile(startSource.getText(file), { target: ts.ScriptTarget.ES2022 })}
     return startRecordingSession;
   `)(outputFormat, prepared, order);
-  assert.equal((await start(true)).ok, prepared);
-  assert.deepEqual(order, [{ type: 'PREPARE_DIRECT_RECORDING', recordingId: 'new-recording', settings: { outputFormat }, fullPlayer: true }, ...(prepared ? ['recording', 'start'] : [])], 'prepare either container before setting recording state; a failed preparation must not start capture');
+  const playback = { src: 'blob:player', requestedAt: 100, position: 1 };
+  assert.equal((await start(true, undefined, playback)).ok, prepared);
+  assert.deepEqual(order, [{ type: 'PREPARE_DIRECT_RECORDING', recordingId: 'new-recording', settings: { outputFormat }, fullPlayer: true, playback }, ...(prepared ? ['recording', 'start'] : [])], 'retain the player request through preparation; a failed preparation must not start recording');
+  if (prepared) {
+    order.failGeometry = true;
+    assert.equal((await start(true)).ok, false);
+    assert.deepEqual(order.slice(-2), [['cancel', 7, 'new-recording'], ['error', 'new-recording']], 'release a popup start even when no recording session was created');
+  }
 }
 console.log('recording startup preparation checks passed');
 

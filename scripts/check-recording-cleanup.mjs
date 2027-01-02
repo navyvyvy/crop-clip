@@ -112,6 +112,7 @@ const { cleanup, cancel, getVideoStream, startDirectPart, messages, observers, d
   const layoutWatch = { disconnected: false, get video() { return regionLayoutVideo; },
     watch(video) { regionLayoutVideo = video; regionLayoutObserver = { disconnect() { layoutWatch.disconnected = true; } }; } };
   const playerCaptureStreams = new WeakMap();
+  const openingCapture = { detach() {} };
   const detachTimers = new Map();
   const window = { clearInterval() {}, setTimeout(fn) { detachTimers.set(1, fn); return 1; }, clearTimeout(id) { detachTimers.delete(id); } };
   const AUDIO_BITS_PER_SECOND = 128000, MILLISECONDS_PER_SECOND = 1000, FINALIZE_REPLY_TIMEOUT_MS = 30_000;

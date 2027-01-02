@@ -570,7 +570,9 @@ async function repairRecordedGaps(part: LoadedPart, opening: boolean, middle: bo
       const data = await ffmpeg.readFile(probeName);
       await deleteFfmpegFile(ffmpeg, probeName, true);
       const { frames, hasAudio } = readGapProbe(typeof data === "string" ? data : new TextDecoder().decode(data));
-      const gaps = findRepairableVideoGaps(frames, part.frameRate, { opening, middle });
+      const gaps = findRepairableVideoGaps(frames, part.frameRate, {
+        opening, middle, preserveAudioStart: hasAudio && part.captureMethod === "screen",
+      });
       if (!gaps.length) return;
 
       if (part.size >= DISK_OUTPUT_MIN_BYTES) workspace = await createEditWorkspace(part.recordingId);

@@ -14,7 +14,7 @@ type WorkerCommand = { type: "prepare"; width: number; height: number; format: "
   | ({ type: "frame"; detach: boolean } & Picture)
   | { type: "pause" }
   | { type: "resume"; at: number; elapsedMs: number; videoClockUs?: number }
-  | { type: "audio"; data: AudioData }
+  | { type: "audio"; data: AudioData; aligned?: boolean }
   | { type: "stop" }
   | { type: "discard" };
 
@@ -273,11 +273,11 @@ async function encodeVideo(): Promise<void> {
   await writing;
 }
 
-function enqueueAudio(data: AudioData): void {
+function enqueueAudio(data: AudioData, aligned = false): void {
   // Stamp on receipt, before a slow write can cross a pause or a loop.
   const source = audioSource;
-  const timestamp = !stopping && source ? timeline.audio(data.timestamp, data.duration) : undefined;
-  if (!source || timestamp === undefined) {
+  const at = !stopping && source ? timeline.audio(data.timestamp, data.duration, aligned ? 0 : audioDelayUs) : undefined;
+  if (!source || at === undefined) {
     data.close();
     postMessage({ type: "audio-read" });
     return;
@@ -293,8 +293,8 @@ function enqueueAudio(data: AudioData): void {
   ownedAudio.add(sample);
   // captureStream can already contain sound the user will only hear after
   // pressing stop. Keep just the device lookahead (at most 80ms) reversible.
-  audioTail.push({ sample, at: timestamp + audioDelayUs });
-  writeAudioThrough(pictures ? timestamp : Infinity);
+  audioTail.push({ sample, at });
+  writeAudioThrough(pictures ? at - audioDelayUs : Infinity);
 }
 
 function writeAudioThrough(throughUs: number, final = false): void {
@@ -354,7 +354,7 @@ addEventListener("message", (event: MessageEvent<WorkerCommand>) => {
       pictures.enqueue({ frame: command.frame, timestamp, direct: command.direct, snapshot });
     }
   } else if (command.type === "discard") discard();
-  else if (command.type === "audio") enqueueAudio(command.data);
+  else if (command.type === "audio") enqueueAudio(command.data, command.aligned);
   else if (command.type === "stop") void stop().catch(reportError);
   else if (command.type === "pause") timeline.pause();
   else if (command.type === "resume") timeline.resume(command.at, command.elapsedMs, command.videoClockUs);

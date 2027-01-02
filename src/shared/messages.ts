@@ -24,7 +24,7 @@ export type SettingsPatch = Partial<Omit<Settings, "shortcutKeys">> & { shortcut
 export type RecordingProgress = { elapsedMs: number; bytes: number };
 
 export type ContentCommand =
-  | { type: "PREPARE_DIRECT_RECORDING"; recordingId: string; settings: Settings; fullPlayer?: boolean }
+  | { type: "PREPARE_DIRECT_RECORDING"; recordingId: string; settings: Settings; fullPlayer?: boolean; playback?: PlaybackSource }
   | { type: "START_SELECTION" }
   | { type: "GET_REGION_GEOMETRY" }
   | { type: "GET_REGION_GEOMETRIES" }

@@ -1,4 +1,5 @@
 import { createRecordingController } from "./recording_controller.js";
+import { createOpeningCapture } from "./recording_opening.js";
 import { canUseSoftwareRecording, softwareRecordingEnabled } from "./software_recording.js";
 import type { DirectCrop } from "./crop_layout.js";
 import { getPlayerRecordingState, type PlayerRecordingState } from "./player_state.js";
@@ -97,6 +98,8 @@ let removeSelectionHandlers: (() => void) | null = null;
 let removeBorderHandlers: (() => void) | null = null;
 let currentRecordingState: PlayerRecordingState = { status: RECORDING_STATUS.idle };
 let preparedRecordingId: string | undefined;
+let playerSettings: Settings = DEFAULT_SETTINGS;
+const openingCapture = createOpeningCapture(handleDetachedPlayer);
 type RecordingControlCommand = RecordingControlMessage["type"];
 let recordingCommandInFlight: RecordingControlCommand | null = null;
 let restartAfterStop: { full: boolean; playback?: PlaybackSource } | undefined;
@@ -139,6 +142,7 @@ function isExtensionContextAvailable(): boolean {
 }
 
 function handleDetachedPlayer(video: HTMLVideoElement): void {
+  openingCapture.detach(video);
   if (regionLayoutVideo === video) stopRegionLayoutWatch();
   stopDirectRecordingForUnload(video);
 }
@@ -725,9 +729,12 @@ function prepareEncoderDuringPlayback(event?: Event): void {
   void checkDirectRecordingEncoder().catch(() => {});
 }
 
-function currentPlayback(): PlaybackSource | undefined {
+function beginFullRecordingInput(): PlaybackSource | undefined {
   const video = findPrimaryVideoElement();
-  return video ? { src: video.currentSrc, position: video.currentTime, requestedAt: Date.now() } : undefined;
+  if (!video) return;
+  const playback = { src: video.currentSrc, position: video.currentTime, requestedAt: Date.now() };
+  openingCapture.begin(video, playback, playerSettings);
+  return playback;
 }
 
 async function runRecordingCommand(type: RecordingControlCommand, recordingId?: string, playback?: PlaybackSource): Promise<void> {
@@ -750,6 +757,7 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
   }
 
   if (type === "CANCEL_RECORDING" && !recordingId) return;
+  if (type === "START_FULL_RECORDING") playback ??= beginFullRecordingInput();
   recordingCommandInFlight = type;
   let succeeded = false;
   let startedRecordingId: string | undefined;
@@ -769,6 +777,7 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
     }
     succeeded = true;
   } finally {
+    if (!succeeded && playback) openingCapture.cancel(playback);
     const pending = pendingRecordingTerminalCommand;
     pendingRecordingTerminalCommand = null;
     recordingCommandInFlight = null;
@@ -776,6 +785,7 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
       const next = restartAfterStop;
       restartAfterStop = undefined;
       if (succeeded) await runRecordingCommand(next.full ? "START_FULL_RECORDING" : "START_RECORDING", undefined, next.playback);
+      else if (next.playback) openingCapture.cancel(next.playback);
     } else if (succeeded && pending && (pending !== "CANCEL_RECORDING" || startedRecordingId)) {
       await runRecordingCommand(pending, startedRecordingId);
     }
@@ -786,7 +796,7 @@ async function runRecordingCommand(type: RecordingControlCommand, recordingId?: 
 async function toggleRecording(full = false): Promise<void> {
   if (recordingCommandInFlight === "STOP_RECORDING" && getDirectRecording()?.stopRequested) {
     // Retain the user's first click, including its position in the buffered broadcast.
-    restartAfterStop ??= { full, playback: full ? currentPlayback() : undefined };
+    restartAfterStop ??= { full, playback: full ? beginFullRecordingInput() : undefined };
     return;
   }
   const recording = currentRecordingState.status === RECORDING_STATUS.recording && !isSaving(currentRecordingState.mode === RECORDING_MODE.full);
@@ -796,8 +806,7 @@ async function toggleRecording(full = false): Promise<void> {
   }
 
   const type = recording ? "STOP_RECORDING" : full ? "START_FULL_RECORDING" : "START_RECORDING";
-  await runRecordingCommand(type, recording ? currentRecordingState.recordingId : undefined,
-    type === "START_FULL_RECORDING" ? currentPlayback() : undefined);
+  await runRecordingCommand(type, recording ? currentRecordingState.recordingId : undefined);
 }
 
 async function cancelRecording(event?: KeyboardEvent): Promise<void> {
@@ -1463,7 +1472,16 @@ function attachBorderControls(border: HTMLDivElement, index: number): () => void
   };
 }
 
+function syncPlaybackAudio(): void {
+  if (!isChzzkPage || document.hidden || !location.pathname.startsWith("/live/")
+    || !playerSettings.enableOriginalStreamRecording || currentRecordingState.recordingElsewhere
+    || currentRecordingState.status === RECORDING_STATUS.recording) return openingCapture.releaseStandby();
+  openingCapture.syncPlayback(findPrimaryVideoElement(), playerSettings);
+}
+
 function applyPlayerSettings(settings: Settings): void {
+  playerSettings = settings;
+  syncPlaybackAudio();
   multiRegionEnabled = settings.enableMultiRegion;
   multiRegionMaxCount = settings.multiRegionMaxCount;
   fullRecordButtonEnabled = settings.enableFullRecordButton;
@@ -2362,6 +2380,7 @@ function suspendPlayerTools(): void {
 }
 
 function syncPlayerToolsForLocation(): void {
+  openingCapture.releaseStandby();
   if (isChzzkClipEditorPage()) {
     suspendPlayerTools();
     return;
@@ -2504,6 +2523,9 @@ if (isExtensionContextAvailable()) {
       const video = (softwareRecordingEnabled && message.fullPlayer) || message.settings.recordingCodec === "hevc"
         ? findPrimaryVideoElement() : null;
       const preferSoftware = Boolean(message.fullPlayer) && canUseSoftwareRecording(video, message.settings);
+      if (video && preferSoftware && message.settings.enableOriginalStreamRecording) {
+        openingCapture.prepare(video, message.playback, message.settings, message.recordingId);
+      }
       const prepare = message.fullPlayer && message.settings.enableOriginalStreamRecording
         ? Promise.resolve() : prepareDirectRecordingEncoder(message.settings,
           message.settings.recordingCodec === "hevc" && video !== null && playbackUsesHevc(video), preferSoftware);
@@ -2556,7 +2578,7 @@ if (isExtensionContextAvailable()) {
     }
 
     if (message.type === "START_DIRECT_RECORDING") {
-      void startDirectRecording(message)
+      void startDirectRecording(message, openingCapture.forRecording(message.recordingId))
         .then((response) => sendResponse(response))
         .catch((error: Error) => sendResponse({ ok: false, error: error.message }));
       return true;
@@ -2570,6 +2592,7 @@ if (isExtensionContextAvailable()) {
     }
 
     if (message.type === "CANCEL_DIRECT_RECORDING") {
+      openingCapture.cancel(message.recordingId);
       void cancelDirectRecording(message.recordingId)
         .then((response) => sendResponse(response))
         .catch((error: Error) => sendResponse({ ok: false, error: error.message }));
@@ -2630,6 +2653,7 @@ if (isExtensionContextAvailable()) {
     if (changes.recordingState) {
       const nextState = getPlayerRecordingState(normalizeRecordingState(changes.recordingState.newValue), getLocalRecordingId());
       currentRecordingState = nextState;
+      syncPlaybackAudio();
       if (selectionActive && isRegionEditingLocked(nextState)) {
         cancelSelection("녹화 중에는 영역을 다시 선택할 수 없습니다.");
       }
@@ -2659,6 +2683,8 @@ window.addEventListener("pointerdown", (event) => {
 }, true);
 
 window.addEventListener("pagehide", () => {
+  openingCapture.releaseStandby();
+  openingCapture.cancel();
   stopDirectRecordingForUnload();
 });
 
@@ -2696,6 +2722,12 @@ window.addEventListener("keydown", (event) => {
   else window.addEventListener("popstate", syncPlayerToolsForLocation);
 
   if (isChzzkPage) {
+    document.addEventListener("visibilitychange", syncPlaybackAudio);
+    for (const type of ["playing", "canplay", "durationchange", "volumechange", "resize"]) {
+      document.addEventListener(type, event => {
+        if (event.target instanceof HTMLVideoElement) syncPlaybackAudio();
+      }, true);
+    }
     document.addEventListener("playing", prepareEncoderDuringPlayback, true);
     document.addEventListener("playing", event => {
       if (!(event.target instanceof HTMLVideoElement)) return;

@@ -5,6 +5,7 @@ import { createPictureClock, createRecordingTimeline, OPENING_BUFFER_MS } from '
 import { isRecordingGap, pausedDurationMs, screenElapsedMs } from '../dist/shared/recording_time.js';
 import { isFullHdRecordingSize } from '../dist/shared/types.js';
 import { createVideoFrameCapture, getNextRecordingFrameDeadline, supportsDirectFrameCapture } from '../dist/content/frame_capture.js';
+import { prependPlaybackAudio } from '../dist/content/recording_audio.js';
 import { findRepairableVideoGaps, readGapProbe } from '../dist/result/webm_gap_repair.js';
 
 const packets = [
@@ -21,6 +22,13 @@ assert.equal(probe.frames.length, 21);
 assert.equal(readGapProbe('packet,video,0.000000\nstream,video\nformat,N/A\n').hasAudio, false);
 const repaired = findRepairableVideoGaps(probe.frames, 30, { opening: true, middle: false });
 assert.equal(repaired.length, 2);
+const fallbackRepair = { opening: true, middle: true, preserveAudioStart: true };
+const firstStall = [0, ...Array.from({ length: 24 }, (_, i) => .1 + i / 30)];
+assert.equal(findRepairableVideoGaps(firstStall, 30, { opening: true, middle: true }).length, 1);
+assert.deepEqual(findRepairableVideoGaps(firstStall, 30, fallbackRepair), [],
+  'a 100ms first picture must not remove 67ms from the first syllable');
+assert.deepEqual(findRepairableVideoGaps([0, ...Array.from({ length: 24 }, (_, i) => .55 + i / 30)], 30, fallbackRepair)[0], { start: .16, end: .55 },
+  'the rest of a long freeze is still repairable');
 assert.ok(Math.abs(repaired[0].start - 2 / 30) < 0.00001, 'presentation order must survive reordered and duplicate packets');
 
 for (const sourceFps of [24, 30, 50, 60]) {
@@ -168,10 +176,10 @@ const worker = {
     message.frame.close();
   },
 };
-const channel = workerCapture.connectWorker(worker);
+const windowMs = workerCapture.beginOpening();
 now += 40;
 const firstSnapshot = now;
-const capacity = Math.ceil(channel.windowMs * 30 / 1000);
+const capacity = Math.ceil(OPENING_BUFFER_MS * 30 / 1000);
 assert.equal(capacity, 30);
 for (let i = 0; i < capacity - 3; i++) {
   hd.timestamp += 33_333;
@@ -179,6 +187,10 @@ for (let i = 0; i < capacity - 3; i++) {
   now += 33;
 }
 assert.equal(pictures.length, 0, 'the encoder is still preparing');
+const firstRetained = workerCapture.firstPicture;
+const channel = workerCapture.connectWorker(worker);
+assert.ok(firstRetained && workerCapture.firstPicture === firstRetained, 'worker preparation must retain the original input queue');
+assert.equal(channel.windowMs, windowMs);
 channel.start();
 assert.deepEqual(pictures.map(p => p.timestamp), Array.from({ length: capacity - 3 }, (_, i) => (firstSnapshot + i * 33) * 1000));
 assert.ok(pictures.every(p => p.source === canvas));
@@ -200,20 +212,59 @@ assert.equal(nativeWriter.writes.length, 1);
 workerCapture.close();
 await tick();
 
-const cancelled = createVideoFrameCapture({ ...hd, format: "RGBA" }, error => errors.push(error), 1000 / 30);
-const waiting = cancelled.connectWorker(worker);
+const delayed = { ...hd, format: "RGBA" };
+const cancelled = createVideoFrameCapture(delayed, error => errors.push(error), 1000 / 30);
+cancelled.beginOpening();
 const held = [];
 for (let i = 0; i < 14; i++) {
   now += 34;
+  delayed.currentTime = i / 30;
   assert.equal(cancelled.paint(drawFrame, true, 'opening'), true);
   held.push(frames.at(-1));
 }
 assert.ok(held[0].closed && held[1].closed, 'expire snapshots outside the opening window');
+assert.equal(cancelled.firstPicture.position, 2 / 30, 'only advertise a position still retained in the queue');
 assert.equal(held.at(-1).closed, undefined);
-waiting.disconnect();
+cancelled.discardOpening();
 assert.ok(held.every(f => f.closed), 'a failed preparation must release its snapshots');
 cancelled.close();
 await tick();
+
+// A picture displayed before a press also needs the sound at its onset.
+for (const [age, rate, expected] of [[20_000, 1, 20_000], [20_600, 1.03, 20_000], [-12_000, 1, 0], [500_000, 1, 0]]) {
+  const player = { ...hd, currentTime: 135, timestamp: 135_000_000 - age, playbackRate: rate };
+  const capture = createVideoFrameCapture(player, assert.fail, 1000 / 30);
+  capture.beginOpening();
+  assert.equal(capture.paint(drawFrame, true, 'opening', true), true);
+  assert.equal(capture.firstPicture.audioAnchorUs, Math.round(now * 1000) - expected);
+  capture.close();
+  await tick();
+}
+
+// Waiting for the background, the original and the encoder can exceed a second.
+// The same number of surfaces must cover a longer interval, starting at click.
+{
+  const player = { ...hd, playbackRate: 1 };
+  const capture = createVideoFrameCapture(player, assert.fail, 1000 / 30);
+  const first = now;
+  const retained = [];
+  capture.beginOpening();
+  for (let i = 0; i < 45; i++) {
+    now = first + i * 1000 / 30;
+    player.currentTime = 135 + i / 30;
+    player.timestamp += 33_333;
+    capture.paint(drawFrame, true, 'opening', true);
+  }
+  assert.equal(capture.firstPicture.position, 135);
+  capture.connectWorker({ postMessage({ frame, timestamp }) {
+    retained.push(timestamp);
+    frame.close();
+  } }).start();
+  assert.equal(retained[0], Math.round(first * 1000));
+  assert.ok(retained.length <= capacity && retained.at(-1) - retained[0] > 1_390_000);
+  assert.ok(retained.slice(1).every((t, i) => t - retained[i] <= 100_000));
+  capture.close();
+}
 
 // A completed wait before the worker exists must be removed from the opening.
 // Pending canvas pictures must not count against the decoder surface limit.
@@ -478,9 +529,46 @@ for (const mode of ['supported', 'unsupported', 'busy', 'slow-probe', 'slow-flus
   encoder.close();
 }
 
+// The two readers see the same packet at the join. Only the tail corresponding
+// to the first picture may precede it, including a partial stereo packet.
+{
+  const previous = globalThis.AudioData;
+  globalThis.AudioData = class { constructor(init) { Object.assign(this, init); } };
+  try {
+    const packet = index => ({
+      sampleRate: 1000, numberOfChannels: 2, numberOfFrames: 20, duration: 20_000,
+      timestamp: 720_000 + 20_000 * index,
+      copyTo(target, { planeIndex, frameOffset }) {
+        for (let j = 0; j < target.length; j++) target[j] = index * 20 + planeIndex * 1000 + frameOffset + j;
+      },
+    });
+    const history = Array.from({ length: 13 }, (_, i) => packet(i));
+    const first = packet(12);
+    const audio = prependPlaybackAudio(history, first, 1_007_000, 80_000);
+    assert.equal(audio.timestamp, 827_000);
+    assert.equal(audio.numberOfFrames, 153);
+    const channel = base => Array.from({ length: 153 }, (_, i) => base + 107 + i);
+    assert.deepEqual([...audio.data], [...channel(0), ...channel(1000)], 'no earlier samples, duplicated join, or missing syllables');
+    assert.equal(prependPlaybackAudio(history.slice(6), first, 1_007_000, 80_000).numberOfFrames, 140,
+      'a partial margin cannot disqualify a complete prefix');
+    assert.equal(prependPlaybackAudio(history, first, 962_000, 80_000).numberOfFrames, 180,
+      'even including the extra packet, keep the absolute limit of 160ms');
+    assert.equal(prependPlaybackAudio(history, first, 1_007_000, 0), undefined);
+    assert.equal(prependPlaybackAudio(history.slice(0, 12), first, 1_007_000, 80_000), undefined);
+    assert.equal(prependPlaybackAudio(history, first, 7_000, 80_000), undefined);
+    assert.equal(prependPlaybackAudio(history.slice(10), first, 1_007_000, 80_000), undefined);
+    history[9].timestamp -= 500_000;
+    assert.equal(prependPlaybackAudio(history, first, 1_007_000, 80_000), undefined);
+  } finally {
+    if (!previous) delete globalThis.AudioData;
+    else globalThis.AudioData = previous;
+  }
+}
+
 // Hold the real worker's encode loop behind a busy encoder. Stop while the
 // remaining pictures are still unread, including pictures preceding a pause.
-for (const [discard, delay] of [[false, 0], [true, 0], [false, 80_000], [true, 80_000]]) {
+for (const [discard, delay, aligned] of [[false, 0], [true, 0], [false, 80_000], [true, 80_000], [false, 80_000, true], [true, 80_000, true]]) {
+  const initialOffset = aligned ? 0 : delay;
   const frameStart = frames.length;
   const encoded = [], replies = [], audio = [], samples = [];
   let release, releaseAudio;
@@ -539,7 +627,13 @@ for (const [discard, delay] of [[false, 0], [true, 0], [false, 80_000], [true, 8
       },
     });
     inputs.push(frame);
-    run(packet((i % 5) * 33_000));
+    const input = packet((i % 5) * 33_000);
+    if (i === 0 && aligned) {
+      input.aligned = true;
+      input.data.timestamp -= delay;
+      input.data.duration += delay;
+    }
+    run(input);
     run({ type: 'frame', direct: true, detach: i > 0,
       timestamp: i < 5 ? 1_000_000 + i * 33_000 : 2_000_000 + (i - 5) * 33_000, frame });
     now += 33;
@@ -562,18 +656,18 @@ for (const [discard, delay] of [[false, 0], [true, 0], [false, 80_000], [true, 8
   release();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(replies.some(r => r.type === 'stopped'), false, 'wait for the audio writer as well as video');
-  assert.deepEqual(audio, [delay]);
+  assert.deepEqual(audio, [initialOffset]);
   releaseAudio();
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(samples.every(data => data.closed));
   if (discard) {
-    assert.deepEqual(audio, [delay]);
+    assert.deepEqual(audio, [initialOffset]);
     assert.deepEqual(encoded, [], 'an encoder becoming writable cannot revive cancelled work');
     assert.equal(replies.some(r => r.type === 'stopped'), false);
     continue;
   }
   assert.deepEqual(encoded, inputs.map((_, i) => i * 33_000));
-  const expectedAudio = encoded.map(t => t + delay).filter(t => t < encoded.at(-1) + 33_333);
+  const expectedAudio = encoded.map((t, i) => t + (i === 0 ? initialOffset : delay)).filter(t => t < encoded.at(-1) + 33_333);
   assert.deepEqual(audio, expectedAudio, 'keep audio through the final picture, excluding device lookahead past stop');
   assert.equal(replies.filter(r => r.type === 'audio-read').length, samples.length);
   assert.ok(inputs.every(frame => frame.closed));
@@ -701,8 +795,8 @@ try {
   assert.equal(resumed.audio(5_000_000, 10_000), 500_000, 'audio keeps its own input clock on the same segment');
 
   const late = createRecordingTimeline(now);
-  now += OPENING_BUFFER_MS + 1;
-  for (let i = 0; i < 12; i++) {
+  now += 1400;
+  for (let i = 0; i < 42; i++) {
     assert.equal(late.video(i * 33_333), i * 33_333, 'do not collapse buffered frames read in a burst');
   }
   for (const videoFirst of [false, true]) for (const delay of [0, OPENING_BUFFER_MS + 1, 3000]) {

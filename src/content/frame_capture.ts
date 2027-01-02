@@ -1,4 +1,4 @@
-import { createPictureClock, CANVAS_BUFFER_MS, OPENING_BUFFER_MS, US_PER_MS, US_PER_SECOND } from "./recording_timeline.js";
+import { createPictureClock, CANVAS_BUFFER_MS, OPENING_BUFFER_MS, PLAYER_OPENING_MS, US_PER_MS, US_PER_SECOND } from "./recording_timeline.js";
 
 // Chrome/Edge expose this API outside lib.dom; unsupported browsers use canvas.
 type FrameTrack = MediaStreamTrack & { writable: WritableStream<VideoFrame> };
@@ -12,34 +12,51 @@ const MAX_NV12_SURFACES = 3;
 // uses four. Budget two compact pictures per canvas slot, leaving headroom.
 const CANVAS_COST = 2;
 
-type Snapshot = { frame: VideoFrame; timestamp: number; direct: boolean };
+type Snapshot = { frame: VideoFrame; timestamp: number; direct: boolean; captured?: { at: number; position: number; audioAnchorUs: number } };
 
 // The track generator can substitute a decoder timestamp for our capture
 // timestamp. Keep pictures and control messages on a single ordered channel.
-function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: number) {
-  const limit = Math.ceil(windowMs / frameIntervalMs);
+function createWorkerQueue(frameIntervalMs: number, budgetMs: number, windowMs: number) {
+  const limit = Math.ceil(budgetMs / frameIntervalMs);
   const clock = createPictureClock();
   const opening: Snapshot[] = [];
   const capacity = limit * CANVAS_COST;
   let pendingCost = 0;
-  let started = false;
+  let worker: Worker | undefined;
   let directCount = 0;
   let latest: { mediaUs: number; timestamp: number; playbackRate: number } | undefined;
   let cancelDrain: (() => void) | undefined;
+
+  function removePicture(index: number) {
+    const [discarded] = opening.splice(index, 1);
+    if (discarded.direct) directCount--;
+    discarded.frame.close();
+  }
+
+  function makeRoomForPicture() {
+    // Preserve both ends of a slow start without increasing the surface budget.
+    // Remove the interior picture that leaves the shortest combined interval.
+    let closest = 1;
+    const span = (i: number) => opening[i + 1].timestamp - opening[i - 1].timestamp;
+    for (let i = 2; i + 1 < opening.length; i++) {
+      if (span(i) < span(closest)) closest = i;
+    }
+    removePicture(closest);
+  }
 
   function canForward(frame: VideoFrame) {
     // In Chromium the planar software decoder supplies I420 pictures. Mixing
     // these with full-range canvas snapshots changes levels inside the same
     // H.264 track. Keep them planar within the existing queue budget. Only
     // pool-backed NV12 surfaces need the extra, much smaller retention cap.
-    return frame.format === "I420" || directCount < (started ? MAX_NV12_SURFACES : 1);
+    return frame.format === "I420" || directCount < (worker ? MAX_NV12_SURFACES : 1);
   }
 
   function send({ frame, timestamp, direct }: Snapshot): void {
     try {
       // A decoder surface must not sit behind a backlog of canvas pictures.
       // The worker can detach it on receipt while preserving the encode order.
-      worker.postMessage({ type: "frame", frame, timestamp, direct, detach: direct && pendingCost > 0 }, [frame]);
+      worker!.postMessage({ type: "frame", frame, timestamp, direct, detach: direct && pendingCost > 0 }, [frame]);
       pendingCost += direct ? 1 : CANVAS_COST;
     } catch (error) {
       frame.close();
@@ -48,6 +65,8 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
   }
 
   return {
+    windowMs,
+    get first() { return opening[0]?.captured; },
     get full() { return pendingCost + CANVAS_COST > capacity; },
     canForward,
     // Spread the remaining slots over time instead of leaving one long hole
@@ -58,25 +77,23 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
       // Reserve a few slots for the handoff without thinning a normal start.
       // A compact frame still needs a full encode. Waiting until the final
       // 12 slots can exhaust all 60 pictures during a sustained encoder stall.
-      const remaining = started ? (capacity - pendingCost) / capacity : (limit - opening.length) / limit;
-      if (remaining > (started ? 0.5 : 0.2)) return true;
+      const remaining = worker ? (capacity - pendingCost) / capacity : (limit - opening.length) / limit;
+      if (remaining > (worker ? 0.5 : 0.2)) return true;
       // At 60fps a 50ms picture can be the last one before the player
       // stalls. Accept it at moderate load, regardless of the pixel format.
       // A more expensive canvas picture must never get a shorter interval.
-      const stride = !started ? 2 : remaining <= 0.25 ? 3 : remaining <= 0.4 ? 2 : 1.5;
+      const stride = !worker ? 2 : remaining <= 0.25 ? 3 : remaining <= 0.4 ? 2 : 1.5;
       const interval = frameIntervalMs * US_PER_MS * playbackRate;
       return mediaUs - latest.mediaUs >= (stride - 0.25) * interval;
     },
-    write(frame: VideoFrame, direct: boolean, playbackRate: number, mediaUs?: number) {
-      const item = { frame, timestamp: clock.timestamp(frame.timestamp, mediaUs, playbackRate), direct };
+    write(frame: VideoFrame, direct: boolean, playbackRate: number, mediaUs?: number, captured?: Snapshot["captured"]) {
+      const item = { frame, timestamp: clock.timestamp(frame.timestamp, mediaUs, playbackRate), direct, captured };
       latest = mediaUs === undefined ? undefined : { mediaUs, timestamp: item.timestamp, playbackRate };
       if (direct) directCount++;
-      if (started) return send(item);
-      while (opening.length && (opening.length >= limit || frame.timestamp - opening[0].frame.timestamp >= windowMs * US_PER_MS)) {
-        const oldest = opening.shift()!;
-        if (oldest.direct) directCount--;
-        oldest.frame.close();
-      }
+      if (worker) return send(item);
+      while (opening.length && frame.timestamp - opening[0].frame.timestamp >= windowMs * US_PER_MS) removePicture(0);
+      if (windowMs > budgetMs && opening.length >= limit - 2 && opening.length >= 3) makeRoomForPicture();
+      else if (opening.length >= limit) removePicture(0);
       opening.push(item);
     },
     resume(ms: number) {
@@ -86,8 +103,8 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
       // Move only earlier pictures forward so the next interval excludes it.
       for (const item of opening) item.timestamp += ms * US_PER_MS;
     },
-    start() {
-      started = true;
+    start(target: Worker) {
+      worker = target;
       while (opening.length) send(opening.shift()!);
     },
     released() { directCount--; },
@@ -98,7 +115,7 @@ function createWorkerQueue(worker: Worker, frameIntervalMs: number, windowMs: nu
     // currentTime can reach the stop position before the corresponding
     // decoded picture is presented. Only drain that same source up to stop.
     drain(player: HTMLVideoElement, finish: () => void): boolean {
-      if (!started || !latest || !player.requestVideoFrameCallback || player.paused || player.seeking
+      if (!worker || !latest || !player.requestVideoFrameCallback || player.paused || player.seeking
         || player.ended || player.playbackRate !== latest.playbackRate || !player.currentSrc) return false;
       const { mediaUs, timestamp, playbackRate } = latest;
       const src = player.currentSrc;
@@ -209,16 +226,25 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
   let advancingSource = false;
   let repeatedStart = false;
   let lastWriteAt = -Infinity;
+  function openingQueue(fromPlayer = false) {
+    if (queue) return queue;
+    const budgetMs = source && (source.videoHeight <= 480 || supportsDirectFrameCapture(source))
+      ? OPENING_BUFFER_MS : CANVAS_BUFFER_MS;
+    return queue = createWorkerQueue(frameIntervalMs, budgetMs, fromPlayer && budgetMs === OPENING_BUFFER_MS ? PLAYER_OPENING_MS : budgetMs);
+  }
   return {
     stream: new MediaStream([track]),
+    beginOpening() { return openingQueue(true).windowMs; },
+    get firstPicture() { return queue?.first; },
+    discardOpening() {
+      queue?.close();
+      queue = undefined;
+    },
     connectWorker(worker: Worker) {
-      const windowMs = source && (source.videoHeight <= 480 || supportsDirectFrameCapture(source))
-        ? OPENING_BUFFER_MS : CANVAS_BUFFER_MS;
-      const input = createWorkerQueue(worker, frameIntervalMs, windowMs);
-      queue = input;
+      const input = openingQueue();
       return {
-        start: input.start,
-        windowMs,
+        start: () => input.start(worker),
+        windowMs: input.windowMs,
         received: input.received,
         released: input.released,
         drain(finish: () => void) {
@@ -243,6 +269,7 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
       if (queue ? queue.full : pendingFrames.size >= (opening ? MAX_OPENING_WRITES : 1)) return false;
       const now = performance.now();
       const timestamp = Math.round(now * US_PER_MS);
+      const captured = opening && queue ? { at: Date.now(), position: source.currentTime, audioAnchorUs: timestamp } : undefined;
       let original: VideoFrame | undefined;
       try {
         original = new VideoFrame(source);
@@ -251,6 +278,13 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
       }
       const sourceTimestamp = original?.timestamp;
       const playbackRate = source.playbackRate;
+      if (captured && sourceTimestamp !== undefined && playbackRate > 0) {
+        // The picture on screen can already be partway through its display
+        // interval. Include its onset, but never skip sound for a picture
+        // scheduled ahead of playback or trust an unrelated decoder clock.
+        const ageUs = (captured.position * US_PER_SECOND - sourceTimestamp) / playbackRate;
+        if (ageUs > 0 && ageUs <= frameIntervalMs * US_PER_MS) captured.audioAnchorUs -= Math.round(ageUs);
+      }
       const useMediaClock = playbackRate === 1 || (fullSource && playbackRate > 0);
       let outputFrame: VideoFrame | undefined;
       try {
@@ -307,7 +341,7 @@ export function createVideoFrameCapture(video: HTMLVideoElement, onError: (error
       lastSourceTimestamp = sourceTimestamp;
       lastWriteAt = now;
       if (queue) {
-        queue.write(outputFrame, decoderSurface, playbackRate, useMediaClock && !repeatedStart ? sourceTimestamp : undefined);
+        queue.write(outputFrame, decoderSurface, playbackRate, useMediaClock && !repeatedStart ? sourceTimestamp : undefined, captured);
         return true;
       }
       pendingFrames.add(outputFrame);

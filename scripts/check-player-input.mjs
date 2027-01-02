@@ -82,9 +82,10 @@ for (const mode of ['region', 'full']) for (const restart of [false, true]) {
     const findPrimaryVideoElement = () => video;
     let recordingCommandInFlight = null, pendingRecordingTerminalCommand = null, restartAfterStop;
     const saving = new Map(), isSaving = () => false, ignoreRecordingRejection = () => {};
+    const openingCapture = { begin(source, playback) { (source.armed ??= []).push(playback); }, cancel() {} }, playerSettings = {};
     const window = { clearInterval() {} };
     const syncRecordingCommandButtons = () => {}, showPlayerFeedback = () => {};
-    ${compile('currentPlayback', 'toggleRecording', 'runRecordingCommand', 'stopDirectRecording', 'stopAndSaveRecording', 'beginRecordingHandoff', 'recordingMetadata', 'requestDirectPartStop', 'releaseDirectRecordingCapture', 'stopRecordingStream')}
+    ${compile('beginFullRecordingInput', 'toggleRecording', 'runRecordingCommand', 'stopDirectRecording', 'stopAndSaveRecording', 'beginRecordingHandoff', 'recordingMetadata', 'requestDirectPartStop', 'releaseDirectRecordingCapture', 'stopRecordingStream')}
     return () => toggleRecording(${mode === 'full'});
   `)(recordingTime, session, video, message => {
     messages.push(message.type);
@@ -99,10 +100,12 @@ for (const mode of ['region', 'full']) for (const restart of [false, true]) {
   assert.deepEqual(messages, ['RECORDING_STOPPING']);
   if (restart) {
     await toggle();
+    if (mode === 'full') assert.equal(video.armed[0].position, 24.25, 'open the next capture before the previous handoff completes');
     assert.equal(messages.length, 1, 'wait for recording state to be released');
     video.currentTime += 2.2;
     handoff({ ok: true });
     await stopping;
+    if (mode === 'full') assert.deepEqual(video.armed, [requested], 'reuse the input opened by the first click');
     if (mode === 'full') assert.equal(requested.position, 24.25, 'restart must retain the click position across slow handoff');
     assert.deepEqual(messages, ['RECORDING_STOPPING', mode === 'full' ? 'START_FULL_RECORDING' : 'START_RECORDING'],
       'pressing again during handoff must start the next capture before final persistence');
@@ -254,7 +257,7 @@ for (const mode of ['region', 'full']) for (const outcome of ['stop', 'cancel', 
     const findPrimaryVideoElement = () => null;
     const window = { alert: message => { throw Error(message); } }, showPlayerFeedback = () => {};
     const syncRecordingCommandButtons = () => presentations.push(recordingCommandInFlight);
-    ${compile('currentPlayback', 'runRecordingCommand', 'toggleRecording', 'cancelRecording')}
+    ${compile('beginFullRecordingInput', 'runRecordingCommand', 'toggleRecording', 'cancelRecording')}
     return { cancel: cancelRecording, toggle: () => toggleRecording(${mode === 'full'}), setState(state) { currentRecordingState = state; } };
   `)(message => { commands.push(message.type); return new Promise((resolve, reject) => replies.push({ resolve, reject })); }, presentations);
   const started = api.toggle();

@@ -61,9 +61,9 @@ export async function expectResultResourcesReleased(page, urlCount) {
   await expect.poll(() => page.evaluate(() => window.testObjectUrls.size), { message: 'temporary media/download URLs must be revoked' }).toBe(urlCount);
 }
 
-export async function prepareVideo(page, width = 640, height = 360, durationMs = 3000, mseMimeType) {
+export async function prepareVideo(page, width = 640, height = 360, durationMs = 3000, mseMimeType, { live = false } = {}) {
   await page.getByRole('button', { name: 'Native', exact: true }).click();
-  await page.evaluate(async ({ width, height, durationMs, mseMimeType }) => {
+  await page.evaluate(async ({ width, height, durationMs, mseMimeType, live }) => {
     await VideoEncoder.isConfigSupported({ codec: 'vp8', width, height, hardwareAcceleration: 'prefer-hardware' });
     const canvas = document.createElement('canvas');
     canvas.width = width; canvas.height = height;
@@ -112,13 +112,14 @@ export async function prepareVideo(page, width = 640, height = 360, durationMs =
       });
       buffer.appendBuffer(await blob.arrayBuffer());
       await appended;
-      source.endOfStream();
+      if (live) source.duration = Infinity;
+      else source.endOfStream();
     } else {
       video.src = URL.createObjectURL(blob);
     }
     video.loop = true;
     await video.play().catch(error => { throw new Error(`${error.message}; source ${recorder.mimeType}, ${chunks.map(chunk => chunk.size)}`); });
-  }, { width, height, durationMs, mseMimeType });
+  }, { width, height, durationMs, mseMimeType, live });
 }
 
 export async function interceptDownloads(page) {

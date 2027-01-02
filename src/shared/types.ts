@@ -157,6 +157,8 @@ export const FPS_WARNING_VIDEO_BITS_PER_SECOND = 6_000_000;
 export const STANDARD_RECORDING_FRAME_RATE = 30;
 export const HIGH_RECORDING_FRAME_RATE = 60;
 export const STARTUP_TRIM_MIN_SECONDS = 0.15;
+// Reserve the first syllable when repairing a gap in the screen fallback.
+export const PLAYBACK_AUDIO_PREFIX_SECONDS = 0.16;
 export const STARTUP_SHORT_STALL_SECONDS = 0.09;
 export const STARTUP_SHORT_STALL_WINDOW_SECONDS = 1;
 export const STARTUP_STALL_WINDOW_SECONDS = 2.5;

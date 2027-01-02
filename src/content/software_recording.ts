@@ -2,6 +2,7 @@ import { isFullHdRecordingSize, STANDARD_RECORDING_FRAME_RATE, type Settings } f
 import { MILLISECONDS_PER_SECOND } from "../shared/time_range.js";
 import { CANVAS_BUFFER_MS, US_PER_MS, US_PER_SECOND } from "./recording_timeline.js";
 import { supportsDirectFrameCapture, type createVideoFrameCapture } from "./frame_capture.js";
+import { readPlayerAudio, type AudioHistory, type PlaybackAudio } from "./recording_audio.js";
 
 declare const CROPCLIP_SOFTWARE_RECORDING_SOURCE: string;
 
@@ -60,10 +61,12 @@ function releaseWorker(worker: Worker, hasInput: boolean): void {
 // Reading a transferred stream in the encoder makes each audio packet wait
 // for a round trip. Keep a bounded number in flight on the same ordered port
 // as the pictures, pause/resume and stop. Only the producer stops at stop().
-function connectAudioInput(stream: ReadableStream<AudioData>, worker: Worker, limit: number, fail: () => void) {
+function connectAudioInput(stream: ReadableStream<AudioData>, worker: Worker, limit: number, fail: () => void, history?: AudioHistory) {
   const reader = stream.getReader();
   let closed = false;
   let pending = 0;
+  let pictureUs: number | undefined;
+  let latencyUs = 0;
   async function read() {
     try {
       while (!closed && pending < limit) {
@@ -73,11 +76,16 @@ function connectAudioInput(stream: ReadableStream<AudioData>, worker: Worker, li
           value.close();
           return;
         }
+        const joined = pictureUs !== undefined ? history?.prepend(value, pictureUs, latencyUs) : undefined;
+        history?.close();
+        history = undefined;
+        const data = joined ?? value;
+        if (joined) value.close();
         try {
-          worker.postMessage({ type: "audio", data: value }, [value]);
+          worker.postMessage({ type: "audio", data, aligned: Boolean(joined) }, [data]);
           pending++;
         } catch (error) {
-          value.close();
+          data.close();
           throw error;
         }
       }
@@ -86,13 +94,18 @@ function connectAudioInput(stream: ReadableStream<AudioData>, worker: Worker, li
     }
   }
   return {
-    start() { void read(); },
+    start(timestamp?: number, delay = 0) {
+      pictureUs = timestamp;
+      latencyUs = delay;
+      void read();
+    },
     received() {
       if (--pending === limit - 1) void read();
     },
     close() {
       if (closed) return;
       closed = true;
+      history?.close();
       void reader.cancel().catch(() => {});
     },
   };
@@ -109,7 +122,19 @@ export function canUseSoftwareRecording(video: HTMLVideoElement | null, settings
     && (settings.videoBitsPerSecond >= MIN_SOFTWARE_RECORDING_BITRATE || (webmFallback && supportsDirectFrameCapture(video)));
 }
 
-export async function prepareSoftwareRecorder(stream: MediaStream, width: number, height: number, format: "webm" | "mp4", bitrate: number, cancel: AbortSignal, defaultOutput = true, frameCapture?: FrameCapture): Promise<SoftwareRecorder | null> {
+export function bufferRecordingAudio(track: MediaStreamTrack, windowMs: number, playback?: PlaybackAudio) {
+  const limit = Math.ceil(windowMs / 10); // Typical capture packets span 10ms.
+  const readable = readPlayerAudio(track, limit);
+  const history = playback?.snapshot();
+  return { readable, limit, history, close() {
+    history?.close();
+    if (!readable.locked) void readable.cancel().catch(() => {});
+  } };
+}
+
+export type BufferedAudio = ReturnType<typeof bufferRecordingAudio>;
+
+export async function prepareSoftwareRecorder(stream: MediaStream, width: number, height: number, format: "webm" | "mp4", bitrate: number, cancel: AbortSignal, defaultOutput = true, frameCapture?: FrameCapture, bufferedAudio?: BufferedAudio): Promise<SoftwareRecorder | null> {
   if (!softwareRecordingEnabled) return null;
   const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: ProcessorConstructor }).MediaStreamTrackProcessor;
   const [video] = stream.getVideoTracks();
@@ -135,15 +160,14 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(2_000)]);
   try {
     // Attach both inputs before the first snapshot. Keep a track reader only for canvas capture.
-    const captureStartedAt = Date.now();
+    const captureStartedAt = frameCapture?.firstPicture?.at ?? Date.now();
     input = frameCapture?.connectWorker(worker);
     const windowMs = input?.windowMs ?? CANVAS_BUFFER_MS;
     const videoFrames = Math.ceil(windowMs * STANDARD_RECORDING_FRAME_RATE / MILLISECONDS_PER_SECOND);
-    const audioPackets = Math.ceil(windowMs / 10); // Typical capture packets span 10ms.
     if (!input) videoStream = new Processor<VideoFrame>({ track: video, maxBufferSize: videoFrames }).readable;
     if (audio) {
-      const stream = new Processor<AudioData>({ track: audio, maxBufferSize: audioPackets }).readable;
-      sound = connectAudioInput(stream, worker, audioPackets, () => recorder?.onerror?.());
+      const { readable, limit, history } = bufferedAudio ?? bufferRecordingAudio(audio, windowMs);
+      sound = connectAudioInput(readable, worker, limit, () => recorder?.onerror?.(), history);
     }
     await new Promise<void>((resolve, reject) => {
       abortPreparation = () => reject(signal.reason);
@@ -175,8 +199,9 @@ export async function prepareSoftwareRecorder(stream: MediaStream, width: number
         worker.postMessage({ type: "start", captureStartedAt: firstFrameAt ?? prepared.captureStartedAt, audioDelayUs,
           tracks: { video: videoStream ?? "frames" } }, transfer);
         hasInput = true;
+        const pictureUs = frameCapture?.firstPicture?.audioAnchorUs;
         input?.start();
-        sound?.start();
+        sound?.start(pictureUs, audioDelayUs);
         prepared.state = "recording";
       },
       pause() {

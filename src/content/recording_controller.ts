@@ -2,7 +2,8 @@ import { stopRecordingStream, releaseDirectRecordingCapture, releaseDirectRecord
 import * as recordingTime from "../shared/recording_time.js";
 import { getVideoStream, watchPlayerDetachment } from "./player_capture.js";
 import { createVideoFrameCapture, getNextRecordingFrameDeadline } from "./frame_capture.js";
-import { canUseSoftwareRecording, prepareSoftwareRecorder } from "./software_recording.js";
+import { canUseSoftwareRecording, prepareSoftwareRecorder, type BufferedAudio } from "./software_recording.js";
+import type { RecordingOpening } from "./recording_opening.js";
 import { openMatchingOriginalStream, type OriginalStreamProbe } from "./original_stream.js";
 import { computeDirectLayout, scaleLayout, type DirectCrop, type DirectCropPlacement } from "./crop_layout.js";
 import type { PlayerRecordingState } from "./player_state.js";
@@ -426,7 +427,7 @@ export function createRecordingController({
     };
   }
 
-  async function startDirectPart(session: DirectRecordingSession, useHevc = false, onStarted?: () => void, preferSoftware = false): Promise<void> {
+  async function startDirectPart(session: DirectRecordingSession, useHevc = false, onStarted?: () => void, preferSoftware = false, bufferedAudio?: BufferedAudio): Promise<void> {
     session.closingPart = false;
 
     const output = session.outputStream;
@@ -440,7 +441,11 @@ export function createRecordingController({
     const canvas = session.canvas;
     const software = preferSoftware && session.mimeType.includes("avc1") && canvas
       ? await prepareSoftwareRecorder(output, canvas.width, canvas.height, session.extension,
-        session.settings.videoBitsPerSecond, session.checkpointAbort.signal, !session.video?.sinkId, session.frameCapture) : null;
+        session.settings.videoBitsPerSecond, session.checkpointAbort.signal, !session.video?.sinkId, session.frameCapture, bufferedAudio) : null;
+    if (!software && bufferedAudio) {
+      session.frameCapture?.discardOpening();
+      bufferedAudio.close();
+    }
     if (!software && preferSoftware && !session.cancelRequested && requiresHardwareDiscovery(session.mimeType, session.extension, useHevc)) {
       await checkDirectRecordingEncoder();
     }
@@ -463,7 +468,12 @@ export function createRecordingController({
         ...(session.stabilizeStartup ? { videoKeyFrameIntervalDuration: MILLISECONDS_PER_SECOND } : {}),
       });
       session.recorder = recorder;
-      if (!software || (session.firstFrameAt !== undefined && session.firstFrameAt < software.captureStartedAt)) {
+      // Use the oldest picture actually retained, even if preparation outlasted the queue.
+      const first = software && session.frameCapture?.firstPicture;
+      if (first) {
+        session.firstFrameAt = first.at;
+        session.firstFramePosition = first.position;
+      } else if (!software || (session.firstFrameAt !== undefined && session.firstFrameAt < software.captureStartedAt)) {
         session.firstFrameAt = software?.captureStartedAt;
         session.firstFramePosition = undefined;
         session.pausedMs = 0;
@@ -599,7 +609,7 @@ export function createRecordingController({
     renderRecordingState(recordingState);
   }
 
-  async function startOriginalRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, fallback: DirectRecordingSession, probe: AbortController, bufferedOnly = false): Promise<void> {
+  async function startOriginalRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, fallback: DirectRecordingSession, probe: AbortController, bufferedOnly = false, opening?: RecordingOpening): Promise<void> {
     const src = video.currentSrc;
     if (video.paused || !src.startsWith("blob:") || (video.duration !== Infinity && !location.pathname.startsWith("/live/"))) {
       return;
@@ -622,7 +632,7 @@ export function createRecordingController({
     if (!Number.isFinite(startTime) || startTime < 0) return;
     const abortOnSeek = () => probe.abort();
     video.addEventListener("seeking", abortOnSeek);
-    const timeout = window.setTimeout(() => probe.abort(), bufferedOnly ? ORIGINAL_START_WINDOW_MS : 5_000);
+    let timeout = window.setTimeout(() => probe.abort(), bufferedOnly ? ORIGINAL_START_WINDOW_MS : 5_000);
     let source;
     let offset: number;
     let start: number;
@@ -632,6 +642,12 @@ export function createRecordingController({
       offset = response.data.offset;
       start = startTime - offset;
       if (start < 0) return;
+      // Only a real candidate gets a separate fragment-read deadline. A slow
+      // extension round trip must not consume its entire budget while we buffer.
+      if (bufferedOnly && opening?.active && response.data.playlists.length) {
+        window.clearTimeout(timeout);
+        timeout = window.setTimeout(() => probe.abort(), 2 * ORIGINAL_START_WINDOW_MS);
+      }
       source = await openMatchingOriginalStream(response.data.playlists, start, probe.signal, !bufferedOnly, command.settings.originalStreamUnlimited, playbackResolution);
     } catch {
       return;
@@ -723,18 +739,20 @@ export function createRecordingController({
     });
   }
 
-  async function startDirectRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>): Promise<MessageResponse> {
+  async function startDirectRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, opening?: RecordingOpening): Promise<MessageResponse> {
     if (directSession && !directSession.stopRequested) {
       cancelDirectRecordingSession(directSession);
     }
 
     const video = findPrimaryVideoElement();
     if (!video) {
+      opening?.close();
       return { ok: false, error: "재생 중인 영상을 찾지 못했습니다." };
     }
 
     const pending = createRecordingSession(command, video, "video/mp4", "mp4");
     directSession = pending;
+    if (opening) pending.checkpointAbort.signal.addEventListener("abort", opening.close, { once: true });
     try {
       if (!await waitForCurrentVideoFrame(video)) {
         return { ok: false, error: "영상 프레임이 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요." };
@@ -745,7 +763,8 @@ export function createRecordingController({
       }
       if (command.fullPlayer && command.settings.enableOriginalStreamRecording) {
         const probe = pending.originalProbe = new AbortController();
-        await startOriginalRecording(command, video, pending, probe, true);
+        const request = !command.playback && opening?.video === video ? { ...command, playback: opening.playback } : command;
+        await startOriginalRecording(request, video, pending, probe, true, opening);
         if (directSession !== pending && directSession?.recordingId === pending.recordingId) {
           if (!directSession.stopRequested) showPlayerFeedback("원본 저장 중");
           return { ok: true };
@@ -753,13 +772,17 @@ export function createRecordingController({
         if (pending.cancelRequested) return { ok: false, error: "녹화 시작이 취소되었습니다." };
         probe.abort();
       }
-      return await startScreenRecording(command, video, pending);
+      return await startScreenRecording(command, video, pending, opening);
     } finally {
+      if (opening) {
+        pending.checkpointAbort.signal.removeEventListener("abort", opening.close);
+        opening.close();
+      }
       if (directSession === pending && !pending.outputStream) cancelDirectRecordingSession(pending);
     }
   }
 
-  async function startScreenRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, pending: DirectRecordingSession): Promise<MessageResponse> {
+  async function startScreenRecording(command: Extract<ContentCommand, { type: "START_DIRECT_RECORDING" }>, video: HTMLVideoElement, pending: DirectRecordingSession, opening?: RecordingOpening): Promise<MessageResponse> {
     const originalProbe = pending.originalProbe ? new AbortController() : undefined;
     const sourceUsesHevc = command.settings.recordingCodec === "hevc" && playbackUsesHevc(video);
     const preferSoftware = Boolean(command.fullPlayer) && canUseSoftwareRecording(video, command.settings);
@@ -794,8 +817,11 @@ export function createRecordingController({
     const frameInterval = MILLISECONDS_PER_SECOND / frameRate;
     // Keep cropped MP4 on a canvas track for Chromium's fallback encoder.
     const useFrameCapture = crops.length === 1 && (mime.extension !== RECORDING_FORMAT.mp4 || command.fullPlayer);
+    const onFrameError = handleVideoFrameError.bind(null, command.recordingId);
+    const buffered = preferSoftware && useFrameCapture && mime.mimeType.includes("avc1")
+      ? opening?.take(video, output, onFrameError) : undefined;
     const frameCapture = useFrameCapture
-      ? createVideoFrameCapture(video, handleVideoFrameError.bind(null, command.recordingId), frameInterval)
+      ? buffered?.frames ?? createVideoFrameCapture(video, onFrameError, frameInterval)
       : null;
     const snapshotOnStart = Boolean(command.fullPlayer && frameCapture);
     // A desynchronized canvas can be overwritten while a queued frame still
@@ -804,7 +830,9 @@ export function createRecordingController({
       ? new OffscreenCanvas(output.width, output.height) : canvas;
     let context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
     const paintCanvas = (placements: DirectCropPlacement[]) => {
-      context ??= surface.getContext("2d", { alpha: false, desynchronized: !preferSoftware });
+      context ??= "transferToImageBitmap" in surface
+        ? surface.getContext("2d", { alpha: false })
+        : surface.getContext("2d", { alpha: false, desynchronized: !preferSoftware });
       if (!context) throw new Error("녹화 화면을 준비하지 못했습니다.");
       context.fillStyle = "#000";
       context.fillRect(0, 0, output.width, output.height);
@@ -853,7 +881,7 @@ export function createRecordingController({
 
     let sourceStream: MediaStream | null = null;
     try {
-      sourceStream = getVideoStream(video, handleDetachedPlayer);
+      sourceStream = buffered?.source ?? getVideoStream(video, handleDetachedPlayer);
     } catch {
       releaseOutput();
       return { ok: false, error: "이 브라우저에서는 현재 영상 녹화를 지원하지 않습니다." };
@@ -964,7 +992,7 @@ export function createRecordingController({
         session.startOnFrame = undefined;
         session.collectingOpening = preferSoftware;
         if (stabilizeStartup) startupStartedAt = lastStartupFrameAt = performance.now();
-        return startDirectPart(session, mime.hevc, originalProbe ? () => tryOriginalRecording(command, video, session, originalProbe) : undefined, preferSoftware);
+        return startDirectPart(session, mime.hevc, originalProbe ? () => tryOriginalRecording(command, video, session, originalProbe) : undefined, preferSoftware, buffered?.sound);
       };
       const useVideoCallbacks = typeof video.requestVideoFrameCallback === "function";
       const drawingStartedAt = performance.now();

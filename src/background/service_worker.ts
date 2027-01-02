@@ -438,17 +438,16 @@ async function startRecordingSession(fullPlayer: boolean, sourceTab?: chrome.tab
   const settings = state.settings;
   const recordingId = crypto.randomUUID();
   // Keep the timer and recording state idle until GPU discovery is complete.
-  const prepared = await sendCommandToContentScript(tabId, { type: "PREPARE_DIRECT_RECORDING", recordingId, settings, fullPlayer });
+  const prepared = await sendCommandToContentScript(tabId, { type: "PREPARE_DIRECT_RECORDING", recordingId, settings, fullPlayer, playback });
   if (!prepared.ok) return prepared;
 
-  await saveRecordingState({
-    status: RECORDING_STATUS.recording,
-    recordingId,
-    tabId,
-    mode: fullPlayer ? RECORDING_MODE.full : RECORDING_MODE.region,
-  });
-
   try {
+    await saveRecordingState({
+      status: RECORDING_STATUS.recording,
+      recordingId,
+      tabId,
+      mode: fullPlayer ? RECORDING_MODE.full : RECORDING_MODE.region,
+    });
     const regionResponse = fullPlayer
       ? await getPlayerRegionGeometry(tabId)
       : settings.enableMultiRegion
@@ -456,6 +455,7 @@ async function startRecordingSession(fullPlayer: boolean, sourceTab?: chrome.tab
         : await getCurrentRegionGeometry(tabId);
     if (!regionResponse.ok || !regionResponse.data) {
       const error = regionResponse.ok ? "녹화할 영상 영역을 찾지 못했습니다." : regionResponse.error;
+      await cancelDirectRecording(tabId, recordingId);
       await markRecordingErrorIfCurrent(recordingId);
       return fail(error);
     }
@@ -463,12 +463,14 @@ async function startRecordingSession(fullPlayer: boolean, sourceTab?: chrome.tab
     const regions = Array.isArray(regionResponse.data) ? regionResponse.data : [regionResponse.data];
     if (!regions[0]) {
       const error = "녹화할 영상 영역을 찾지 못했습니다.";
+      await cancelDirectRecording(tabId, recordingId);
       await markRecordingErrorIfCurrent(recordingId);
       return fail(error);
     }
 
     const stateBeforeStart = await loadRecordingState();
     if (stateBeforeStart.status !== RECORDING_STATUS.recording || stateBeforeStart.recordingId !== recordingId) {
+      await cancelDirectRecording(tabId, recordingId);
       return fail("녹화 시작이 취소되었습니다.");
     }
 
